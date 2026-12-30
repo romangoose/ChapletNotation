@@ -1,3 +1,6 @@
+# Any copyright is dedicated to the Public Domain.
+# https://creativecommons.org/publicdomain/zero/1.0/
+
 import re
 from typing import List, Optional
 from .ast import Node, Symbol, Range, Sequence

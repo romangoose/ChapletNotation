@@ -1,3 +1,6 @@
+# Any copyright is dedicated to the Public Domain.
+# https://creativecommons.org/publicdomain/zero/1.0/
+
 from dataclasses import dataclass
 from typing import List, Optional, Set
 from .ast import Range, Track

@@ -2,6 +2,8 @@ package org.publicdomain.countorchant // ОСТАВЬТЕ ВАШУ СТРОЧК�
 
 import android.content.Context
 import android.content.Intent
+import android.database.ContentObserver
+import android.hardware.SensorManager
 import android.media.AudioAttributes
 import android.media.AudioManager
 import android.media.MediaPlayer
@@ -9,17 +11,25 @@ import android.media.ToneGenerator
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
 import android.provider.OpenableColumns
+import android.provider.Settings
 import android.view.KeyEvent
+import android.view.OrientationEventListener
+import android.view.Surface
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -27,20 +37,27 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.ui.Alignment
-import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
@@ -55,7 +72,7 @@ import java.util.UUID
 import kotlin.math.abs
 
 class MainActivity : ComponentActivity() {
-    private var onVolumeKeyPressed: ((isPlus: Boolean) -> Unit)? = null
+    private var onVolumeKeyPressed: ((isVolumeDown: Boolean) -> Unit)? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -90,7 +107,7 @@ class MainActivity : ComponentActivity() {
 }
 
 // ============================================================
-//  МОДЕЛИ ДАННЫХ
+//  МОДЕЛИ ДАННЫХ И РОУТИНГ ТРЕКОВ
 // ============================================================
 
 data class NotationPreset(
@@ -106,19 +123,37 @@ data class BeadSettings(
     val customSoundName: String? = null
 )
 
+data class TrackChannelRouting(
+    val vibration: Boolean = true,
+    val sound: Boolean = true,
+    val flash: Boolean = true
+)
+
 data class GlobalSettings(
     val vibration: Boolean = true,
     val sound: Boolean = true,
     val flash: Boolean = true,
     val nightMode: Boolean = false,
-    val decrementPattern: String = "b.b"
+    val decrementPattern: String = "b.b",
+    val invertControls: Boolean = false,
+    val minusZoneRatio: Float = 0.33f,
+    val minusColorHex: Long = 0xFFFFEBEE,
+    val plusColorHex: Long = 0xFFE8F5E9,
+    val smoothGradient: Boolean = false,
+    val autoWeightRouting: Boolean = false,
+    val trackRouting: List<TrackChannelRouting> = listOf(
+        TrackChannelRouting(vibration = true, sound = true, flash = true),
+        TrackChannelRouting(vibration = false, sound = true, flash = false),
+        TrackChannelRouting(vibration = false, sound = false, flash = true)
+    )
 )
+fun normalizeFormula(raw: String): String {
+    return raw
+        .replace(Regex("[\\r\\n\\t]+"), " ")
+        .replace(Regex(" {2,}"), " ")
+        .trim()
+}
 
-/**
- * Компилятор паттерна бусины.
- * Символы 'b' (120 мс), 'B' (350 мс), '.' (пауза 100 мс).
- * Соседние буквы без точек склеиваются в один импульс; '.' разбивает на паузу.
- */
 object BeadPatternCompiler {
     const val SHORT_MS = 120L
     const val LONG_MS = 350L
@@ -153,8 +188,8 @@ object BeadPatternCompiler {
                     flushPulse()
                     phases.add(Phase(false, PAUSE_MS))
                 }
-                ' ', '\t', '\n' -> { /* пропускаем */ }
-                else -> { /* игнорируем неизвестные */ }
+                ' ', '\t', '\n' -> { }
+                else -> { }
             }
         }
         flushPulse()
@@ -163,13 +198,6 @@ object BeadPatternCompiler {
 
     fun totalDurationMs(pattern: String): Long = compile(pattern).sumOf { it.durationMs }
 
-    /**
-     * Автопаттерн:
-     *   • Берём не более двух первых букв символа.
-     *   • Верхний регистр → 'B', нижний → 'b'.
-     *   • Пауза '.' вставляется только между РАЗНЫМИ буквами (без учёта регистра).
-     *     Если буквы совпадают — импульсы склеиваются.
-     */
     fun autoPatternFor(symbol: String): String {
         val letters = symbol.filter { it.isLetter() }.take(2)
         if (letters.isEmpty()) return "b"
@@ -189,6 +217,120 @@ object BeadPatternCompiler {
 
 fun defaultPatternForSymbol(symbol: String): String = BeadPatternCompiler.autoPatternFor(symbol)
 
+fun beadWeight(symbol: String, beadSettings: Map<String, BeadSettings>): Long {
+    val letters = symbol.filter { it.isLetter() }.take(2)
+    val upperCount = letters.count { it.isUpperCase() }
+    val sameLetter = letters.length == 2 && letters[0].equals(letters[1], ignoreCase = true)
+
+    val rankScore = when {
+        upperCount == 2 && sameLetter -> 5000L
+        upperCount == 2 -> 4000L
+        upperCount == 1 && letters.length == 1 -> 3000L
+        upperCount == 1 && letters.length == 2 -> 2000L
+        letters.isNotEmpty() -> 1000L
+        else -> 500L
+    }
+    val pattern = beadSettings[symbol]?.pattern ?: defaultPatternForSymbol(symbol)
+    val durationScore = BeadPatternCompiler.totalDurationMs(pattern)
+    return rankScore + durationScore
+}
+
+fun beadColorForSymbol(symbol: String?, nightMode: Boolean): Color {
+    if (symbol.isNullOrBlank()) {
+        return if (nightMode) Color(0xFF888888) else Color.DarkGray
+    }
+    val letters = symbol.filter { it.isLetter() }.take(2)
+    if (letters.isEmpty()) {
+        return if (nightMode) Color(0xFFAAAAAA) else Color(0xFF455A64)
+    }
+
+    val upperCount = letters.count { it.isUpperCase() }
+    val isTwoLetters = letters.length == 2
+    val sameLetter = isTwoLetters && letters[0].equals(letters[1], ignoreCase = true)
+
+    return when {
+        upperCount == 2 && sameLetter ->
+            if (nightMode) Color(0xFFF48FB1) else Color(0xFF880E4F)
+        upperCount == 2 ->
+            if (nightMode) Color(0xFFEF9A9A) else Color(0xFFC62828)
+        upperCount == 1 && !isTwoLetters ->
+            if (nightMode) Color(0xFF90CAF9) else Color(0xFF1565C0)
+        upperCount == 1 && isTwoLetters ->
+            if (nightMode) Color(0xFFCE93D8) else Color(0xFF6A1B9A)
+        else ->
+            if (nightMode) Color(0xFFB0BEC5) else Color(0xFF37474F)
+    }
+}
+
+data class RoutedTickOutput(
+    val vibroBead: String?,
+    val soundBead: String?,
+    val flashBead: String?,
+    val displayBeads: List<String>
+)
+
+fun resolveMultiTrackOutput(
+    activeBeads: List<String?>,
+    globalSettings: GlobalSettings,
+    beadSettings: Map<String, BeadSettings>
+): RoutedTickOutput {
+    val activeTracks = activeBeads.take(3)
+    val nonBlankAll = activeTracks.filterNotNull().filter { it.isNotBlank() }
+
+    fun pickHeaviest(candidates: List<String>): String? =
+        candidates.maxByOrNull { beadWeight(it, beadSettings) }
+
+    if (activeTracks.size <= 1) {
+        val single = nonBlankAll.firstOrNull()
+        return RoutedTickOutput(
+            vibroBead = if (globalSettings.vibration) single else null,
+            soundBead = if (globalSettings.sound) single else null,
+            flashBead = if (globalSettings.flash) single else null,
+            displayBeads = nonBlankAll
+        )
+    }
+
+    if (globalSettings.autoWeightRouting) {
+        val winner = pickHeaviest(nonBlankAll)
+        return RoutedTickOutput(
+            vibroBead = if (globalSettings.vibration) winner else null,
+            soundBead = if (globalSettings.sound) winner else null,
+            flashBead = if (globalSettings.flash) winner else null,
+            displayBeads = listOfNotNull(winner)
+        )
+    }
+
+    val vibroCandidates = mutableListOf<String>()
+    val soundCandidates = mutableListOf<String>()
+    val flashCandidates = mutableListOf<String>()
+    val routedDisplay = mutableListOf<String>()
+
+    activeTracks.forEachIndexed { idx, sym ->
+        if (!sym.isNullOrBlank()) {
+            val route = globalSettings.trackRouting.getOrElse(idx) {
+                TrackChannelRouting(vibration = false, sound = false, flash = false)
+            }
+            val anyChannelActive =
+                (globalSettings.vibration && route.vibration) ||
+                        (globalSettings.sound && route.sound) ||
+                        (globalSettings.flash && route.flash)
+
+            if (anyChannelActive) {
+                routedDisplay.add(sym)
+            }
+            if (globalSettings.vibration && route.vibration) vibroCandidates.add(sym)
+            if (globalSettings.sound && route.sound) soundCandidates.add(sym)
+            if (globalSettings.flash && route.flash) flashCandidates.add(sym)
+        }
+    }
+
+    return RoutedTickOutput(
+        vibroBead = pickHeaviest(vibroCandidates),
+        soundBead = pickHeaviest(soundCandidates),
+        flashBead = pickHeaviest(flashCandidates),
+        displayBeads = routedDisplay.ifEmpty { nonBlankAll }
+    )
+}
 // ============================================================
 //  ХРАНИЛИЩЕ
 // ============================================================
@@ -200,54 +342,165 @@ class StorageManager(context: Context) {
         NotationPreset(
             "1",
             "Тасбих",
-            "\"аль-Курси\":AK > Тасбихат:((\"Тасбих\":3*(11*s/G)/Gg + \"Тахмид\":3*(11*s/G)/Gg + \"Такбир\":3*(11*s/G)/Gg)/GG + \"Тахлиль\":TH)"
+            listOf(
+                "\"аль-Курси\":AK >",
+                "Тасбихат:(",
+                "  (",
+                "    \"Тасбих\":3*(11s/G)/Gg +",
+                "    \"Тахмид\":3(11s/G)/Gg +",
+                "    \"Такбир\":3(11s/G)/Gg",
+                "  )/GG +",
+                "  \"Тахлиль\":TH",
+                ")"
+            ).joinToString("\n")
         ),
         NotationPreset(
             "2",
             "Розарий",
-            "вступление:(\"Крест\":K + \"Отче наш\":O + 3*\"Богородице\":m + \"Слава\":Sl) > круги:(5*декада:(\"Отче наш\":O + 10*\"Богородице\":m/M + \"Слава\":Sl + \"Фатимская\":FF))"
+            listOf(
+                "вступление:(",
+                "  \"Крест\":K +",
+                "  \"Отче наш\":O +",
+                "  3\"Богородице\":m +",
+                "  \"Слава\":Sl",
+                ") >",
+                "круги:(",
+                "  5декада:(",
+                "    \"Отче наш\":O +",
+                "    10\"Богородице\":m/M +",
+                "    \"Слава\":Sl +",
+                "    \"Фатимская\":FF",
+                "  )",
+                ")"
+            ).joinToString("\n")
         ),
         NotationPreset(
             "3",
             "Богородичное правило",
-            "15*десяток:(\"Отче наш\":O + 10*\"Богородице Дево, радуйся\":m/M + \"Милосердия двери\":MM)"
+            listOf(
+                "15десяток:(",
+                "  \"Отче наш\":O +",
+                "  10\"Богородице Дево, радуйся\":m/M +",
+                "  \"Милосердия двери\":MM",
+                ")"
+            ).joinToString("\n")
+        ),
+        NotationPreset(
+            "4",
+            "Лестовка (молитвы и поклоны)",
+            listOf(
+                "молитвы:(",
+                "  \"Аллилуия нач.\":3a +",
+                "  \"Апостолы\":(12i + \"Помяни Господи\":P) +",
+                "  \"Пост Христов\":(38i + \"Помяни Владыко\":P) +",
+                "  \"Лет земных\":(33i + \"Помяни Святыи\":P) +",
+                "  \"Пророчества\":17i +",
+                "  \"Аллилуия кон.\":3a",
+                ") ;",
+                "поклоны:(",
+                "  \"Начало (земн.)\":3Z +",
+                "  \"Апостолы (земн.)\":13Z +",
+                "  \"38 ступ. (поясн.)\":38p +",
+                "  \"2-я великая (земн.)\":Z +",
+                "  \"33 ступ. (поясн.)\":33p +",
+                "  \"Конец (земн.)\":21Z",
+                ")"
+            ).joinToString("\n")
         )
     )
 
     fun loadPresets(): List<NotationPreset> {
+        if (!prefs.getBoolean("presets_schema_v2", false)) {
+            prefs.edit().remove("presets").putBoolean("presets_schema_v2", true).commit()
+            return defaultPresets
+        }
         val jsonStr = prefs.getString("presets", null) ?: return defaultPresets
+        val deletedDefaults = prefs.getStringSet("deleted_default_ids", emptySet()) ?: emptySet()
+
         return try {
             val arr = JSONArray(jsonStr)
-            val list = mutableListOf<NotationPreset>()
+            val savedMap = mutableMapOf<String, NotationPreset>()
+            val customList = mutableListOf<NotationPreset>()
+            val defaultIds = defaultPresets.map { it.id }.toSet()
+
             for (i in 0 until arr.length()) {
                 val obj = arr.getJSONObject(i)
-                list.add(
-                    NotationPreset(
-                        id = obj.getString("id"),
-                        title = obj.getString("title"),
-                        formula = obj.getString("formula")
-                    )
+                val item = NotationPreset(
+                    id = obj.getString("id"),
+                    title = obj.getString("title"),
+                    formula = obj.getString("formula")
                 )
+                if (item.id in defaultIds) {
+                    savedMap[item.id] = item
+                } else {
+                    customList.add(item)
+                }
             }
-            list.ifEmpty { defaultPresets }
+
+            val mergedDefaults = defaultPresets
+                .filter { it.id !in deletedDefaults }
+                .map { def -> savedMap[def.id] ?: def }
+
+            (mergedDefaults + customList).ifEmpty { defaultPresets }
         } catch (e: Exception) {
             defaultPresets
         }
     }
 
     fun savePresets(presets: List<NotationPreset>) {
+        val defaultMap = defaultPresets.associateBy { it.id }
+        val currentIds = presets.map { it.id }.toSet()
+        val deletedDefaults = defaultMap.keys.filter { it !in currentIds }.toSet()
+
         val arr = JSONArray()
         presets.forEach { preset ->
-            val obj = JSONObject().apply {
-                put("id", preset.id)
-                put("title", preset.title)
-                put("formula", preset.formula)
+            val def = defaultMap[preset.id]
+            if (def == null || def.title != preset.title || def.formula != preset.formula) {
+                val obj = JSONObject().apply {
+                    put("id", preset.id)
+                    put("title", preset.title)
+                    put("formula", preset.formula)
+                }
+                arr.put(obj)
             }
-            arr.put(obj)
         }
-        prefs.edit().putString("presets", arr.toString()).commit()
+
+        prefs.edit()
+            .putString("presets", arr.toString())
+            .putStringSet("deleted_default_ids", deletedDefaults)
+            .commit()
     }
 
+    fun isDefaultPresetModified(preset: NotationPreset): Boolean {
+        val def = defaultPresets.find { it.id == preset.id } ?: return false
+        return def.title != preset.title || def.formula != preset.formula
+    }
+
+    fun restoreSingleDefaultPreset(
+        presetId: String,
+        currentPresets: List<NotationPreset>
+    ): List<NotationPreset> {
+        val def = defaultPresets.find { it.id == presetId } ?: return currentPresets
+        val updated = currentPresets.map { if (it.id == presetId) def else it }
+        savePresets(updated)
+        return updated
+    }
+
+    fun hasDeletedDefaults(currentPresets: List<NotationPreset>): Boolean {
+        val currentIds = currentPresets.map { it.id }.toSet()
+        return defaultPresets.any { it.id !in currentIds }
+    }
+
+    fun restoreDeletedDefaultPresets(currentPresets: List<NotationPreset>): List<NotationPreset> {
+        val currentMap = currentPresets.associateBy { it.id }
+        val defaultIds = defaultPresets.map { it.id }.toSet()
+        val mergedDefaults = defaultPresets.map { def -> currentMap[def.id] ?: def }
+        val customOnly = currentPresets.filter { it.id !in defaultIds }
+        val restored = mergedDefaults + customOnly
+        prefs.edit().remove("deleted_default_ids").commit()
+        savePresets(restored)
+        return restored
+    }
     fun loadActivePresetId(): String = prefs.getString("active_preset_id", "1") ?: "1"
     fun saveActivePresetId(id: String) {
         prefs.edit().putString("active_preset_id", id).commit()
@@ -293,22 +546,70 @@ class StorageManager(context: Context) {
     }
 
     fun loadGlobalSettings(): GlobalSettings {
+        val defaultRouting = listOf(
+            TrackChannelRouting(vibration = true, sound = true, flash = true),
+            TrackChannelRouting(vibration = false, sound = true, flash = false),
+            TrackChannelRouting(vibration = false, sound = false, flash = true)
+        )
+        val routingRaw = prefs.getString("gs_track_routing", null)
+        val loadedRouting = if (routingRaw != null) {
+            try {
+                val arr = JSONArray(routingRaw)
+                (0 until 3).map { idx ->
+                    if (idx < arr.length()) {
+                        val o = arr.getJSONObject(idx)
+                        TrackChannelRouting(
+                            vibration = o.optBoolean("v", idx == 0),
+                            sound = o.optBoolean("s", idx <= 1),
+                            flash = o.optBoolean("f", idx == 0 || idx == 2)
+                        )
+                    } else defaultRouting[idx]
+                }
+            } catch (_: Exception) {
+                defaultRouting
+            }
+        } else {
+            defaultRouting
+        }
+
         return GlobalSettings(
             vibration = prefs.getBoolean("gs_vibration", true),
             sound = prefs.getBoolean("gs_sound", true),
             flash = prefs.getBoolean("gs_flash", true),
             nightMode = prefs.getBoolean("gs_night", false),
-            decrementPattern = prefs.getString("gs_decrement_pattern", "b.b") ?: "b.b"
+            decrementPattern = prefs.getString("gs_decrement_pattern", "b.b") ?: "b.b",
+            invertControls = prefs.getBoolean("gs_invert_controls", false),
+            minusZoneRatio = prefs.getFloat("gs_minus_ratio", 0.33f).coerceIn(0.1f, 0.9f),
+            minusColorHex = prefs.getLong("gs_minus_color", 0xFFFFEBEE),
+            plusColorHex = prefs.getLong("gs_plus_color", 0xFFE8F5E9),
+            smoothGradient = prefs.getBoolean("gs_smooth_gradient", false),
+            autoWeightRouting = prefs.getBoolean("gs_auto_weight_routing", false),
+            trackRouting = loadedRouting
         )
     }
 
     fun saveGlobalSettings(gs: GlobalSettings) {
+        val arr = JSONArray()
+        gs.trackRouting.take(3).forEach { r ->
+            arr.put(JSONObject().apply {
+                put("v", r.vibration)
+                put("s", r.sound)
+                put("f", r.flash)
+            })
+        }
         prefs.edit()
             .putBoolean("gs_vibration", gs.vibration)
             .putBoolean("gs_sound", gs.sound)
             .putBoolean("gs_flash", gs.flash)
             .putBoolean("gs_night", gs.nightMode)
             .putString("gs_decrement_pattern", gs.decrementPattern)
+            .putBoolean("gs_invert_controls", gs.invertControls)
+            .putFloat("gs_minus_ratio", gs.minusZoneRatio)
+            .putLong("gs_minus_color", gs.minusColorHex)
+            .putLong("gs_plus_color", gs.plusColorHex)
+            .putBoolean("gs_smooth_gradient", gs.smoothGradient)
+            .putBoolean("gs_auto_weight_routing", gs.autoWeightRouting)
+            .putString("gs_track_routing", arr.toString())
             .commit()
     }
 }
@@ -385,6 +686,29 @@ class SoundEngine(
     }
 }
 
+@Composable
+fun RotatedContainer(
+    targetRotation: Float,
+    content: @Composable () -> Unit
+) {
+    val animatedRotation by animateFloatAsState(targetValue = targetRotation, label = "screenRotation")
+    val isLandscape = targetRotation == 90f || targetRotation == 270f
+    BoxWithConstraints(
+        modifier = Modifier.fillMaxSize(),
+        contentAlignment = Alignment.Center
+    ) {
+        val w = if (isLandscape) maxHeight else maxWidth
+        val h = if (isLandscape) maxWidth else maxHeight
+        Box(
+            modifier = Modifier
+                .requiredWidth(w)
+                .requiredHeight(h)
+                .graphicsLayer { rotationZ = animatedRotation }
+        ) {
+            content()
+        }
+    }
+}
 // ============================================================
 //  ОСНОВНОЙ ЭКРАН
 // ============================================================
@@ -394,6 +718,7 @@ fun BeadCounterApp(registerVolumeListener: ((Boolean) -> Unit) -> Unit) {
     val context = LocalContext.current
     val storage = remember { StorageManager(context) }
     val scope = rememberCoroutineScope()
+
     var presets by remember { mutableStateOf(storage.loadPresets()) }
     var activePresetId by remember { mutableStateOf(storage.loadActivePresetId()) }
     var count by remember { mutableLongStateOf(storage.loadCount()) }
@@ -402,22 +727,110 @@ fun BeadCounterApp(registerVolumeListener: ((Boolean) -> Unit) -> Unit) {
     var showSettingsDialog by remember { mutableStateOf(false) }
     var flashVisible by remember { mutableStateOf(false) }
 
+    fun isSystemAutoRotateEnabled(): Boolean {
+        return try {
+            Settings.System.getInt(
+                context.contentResolver,
+                Settings.System.ACCELEROMETER_ROTATION,
+                0
+            ) == 1
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun getLockedUserRotationAngle(): Float {
+        return try {
+            when (
+                Settings.System.getInt(
+                    context.contentResolver,
+                    Settings.System.USER_ROTATION,
+                    Surface.ROTATION_0
+                )
+            ) {
+                Surface.ROTATION_90 -> 90f
+                Surface.ROTATION_180 -> 180f
+                Surface.ROTATION_270 -> 270f
+                else -> 0f
+            }
+        } catch (_: Exception) {
+            0f
+        }
+    }
+
+    var autoRotateEnabled by remember { mutableStateOf(isSystemAutoRotateEnabled()) }
+    var targetRotation by remember {
+        mutableFloatStateOf(if (isSystemAutoRotateEnabled()) 0f else getLockedUserRotationAngle())
+    }
+    val animatedRotation by animateFloatAsState(targetValue = targetRotation, label = "textRotation")
+
+    DisposableEffect(context) {
+        val autoRotateUri = Settings.System.getUriFor(Settings.System.ACCELEROMETER_ROTATION)
+        val userRotationUri = Settings.System.getUriFor(Settings.System.USER_ROTATION)
+
+        val rotationObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
+            override fun onChange(selfChange: Boolean, uri: Uri?) {
+                val wasEnabled = autoRotateEnabled
+                val enabled = isSystemAutoRotateEnabled()
+                autoRotateEnabled = enabled
+
+                if (!wasEnabled && !enabled && uri == userRotationUri) {
+                    targetRotation = getLockedUserRotationAngle()
+                }
+            }
+        }
+
+        context.contentResolver.registerContentObserver(autoRotateUri, false, rotationObserver)
+        context.contentResolver.registerContentObserver(userRotationUri, false, rotationObserver)
+
+        val orientationListener = object : OrientationEventListener(context, SensorManager.SENSOR_DELAY_UI) {
+            override fun onOrientationChanged(orientation: Int) {
+                if (!autoRotateEnabled) return
+                if (orientation == ORIENTATION_UNKNOWN) return
+
+                val newAngle = when (orientation) {
+                    in 45..134 -> 270f
+                    in 135..224 -> 180f
+                    in 225..314 -> 90f
+                    else -> 0f
+                }
+                if (newAngle != targetRotation) {
+                    targetRotation = newAngle
+                }
+            }
+        }
+
+        if (orientationListener.canDetectOrientation()) {
+            orientationListener.enable()
+        }
+
+        onDispose {
+            context.contentResolver.unregisterContentObserver(rotationObserver)
+            orientationListener.disable()
+        }
+    }
+
     val activePreset = remember(presets, activePresetId) {
         presets.find { it.id == activePresetId } ?: presets.first()
     }
+
     val engine = remember(activePreset) {
         try {
-            NotationEngine(activePreset.formula)
+            NotationEngine(normalizeFormula(activePreset.formula))
         } catch (e: Exception) {
             NotationEngine("circle : 9b + B")
         }
     }
+
     val evalResult = remember(engine, count) { engine.evaluate(count) }
+    val routedOutput = remember(evalResult, globalSettings, beadSettings) {
+        resolveMultiTrackOutput(evalResult.activeBeads, globalSettings, beadSettings)
+    }
+
     val soundEngine = remember { SoundEngine(context.applicationContext, scope) }
     val vibrator = remember {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            val manager =
-                context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager
+            val manager = context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager
             manager.defaultVibrator
         } else {
             @Suppress("DEPRECATION")
@@ -425,24 +838,19 @@ fun BeadCounterApp(registerVolumeListener: ((Boolean) -> Unit) -> Unit) {
         }
     }
 
-    // --- Кэш разобранных бусин: presetId → (сохранённая формула, набор бусин) ---
-    // Парсим только пресеты с новой или изменённой формулой,
-    // не при каждом открытии вкладки «Бусины».
     val presetBeadCache = remember {
         mutableStateMapOf<String, Pair<String, Set<String>>>()
     }
 
     LaunchedEffect(presets) {
         val currentIds = presets.map { it.id }.toSet()
-        // Убираем записи удалённых пресетов
         presetBeadCache.keys.filter { it !in currentIds }
             .forEach { presetBeadCache.remove(it) }
-        // Парсим только новые или с изменившейся формулой
         for (preset in presets) {
             val cached = presetBeadCache[preset.id]
             if (cached == null || cached.first != preset.formula) {
                 val beads = try {
-                    NotationEngine(preset.formula).getAllBeadNames()
+                    NotationEngine(normalizeFormula(preset.formula)).getAllBeadNames()
                 } catch (_: Exception) {
                     emptySet()
                 }
@@ -451,7 +859,6 @@ fun BeadCounterApp(registerVolumeListener: ((Boolean) -> Unit) -> Unit) {
         }
     }
 
-    // --- Авторегистрация бусин из активной нотации ---
     LaunchedEffect(activePreset) {
         val names = try {
             engine.getAllBeadNames()
@@ -469,7 +876,6 @@ fun BeadCounterApp(registerVolumeListener: ((Boolean) -> Unit) -> Unit) {
         }
     }
 
-    // --- Ночной режим: яркость окна ---
     LaunchedEffect(globalSettings.nightMode) {
         try {
             val activity = context as? ComponentActivity
@@ -482,34 +888,74 @@ fun BeadCounterApp(registerVolumeListener: ((Boolean) -> Unit) -> Unit) {
         } catch (_: Exception) {}
     }
 
-    // --- Планировщик отклика по паттерну ---
-    suspend fun playPatternResponse(pattern: String, customUri: String?) {
+    suspend fun playSingleChannelPattern(
+        pattern: String,
+        customUri: String?,
+        doVibro: Boolean,
+        doSound: Boolean,
+        doFlash: Boolean
+    ) {
         val phases = BeadPatternCompiler.compile(pattern)
         if (phases.isEmpty()) return
-        if (globalSettings.sound) {
+
+        if (doSound) {
             if (customUri != null) {
                 soundEngine.playCustomSound(Uri.parse(customUri), pattern)
             } else {
                 soundEngine.playSystemClick(pattern)
             }
         }
+
+        if (!doVibro && !doFlash) return
+
         for (phase in phases) {
             if (phase.isPulse) {
-                if (globalSettings.vibration) {
-                    vibrateSingle(phase.durationMs, vibrator)
-                }
-                if (globalSettings.flash) {
-                    flashVisible = true
-                }
+                if (doVibro) vibrateSingle(phase.durationMs, vibrator)
+                if (doFlash) flashVisible = true
             } else {
-                if (globalSettings.flash) {
-                    flashVisible = false
-                }
+                if (doFlash) flashVisible = false
             }
             delay(phase.durationMs)
         }
-        if (globalSettings.flash) {
-            flashVisible = false
+        if (doFlash) flashVisible = false
+    }
+    fun triggerRoutedResponse(routed: RoutedTickOutput) {
+        fun patternOf(sym: String): String =
+            beadSettings[sym]?.pattern ?: defaultPatternForSymbol(sym)
+
+        val vSym = routed.vibroBead
+        val sSym = routed.soundBead
+        val fSym = routed.flashBead
+
+        val activeSyms = listOfNotNull(vSym, sSym, fSym).distinct()
+        if (activeSyms.size == 1) {
+            val sym = activeSyms.first()
+            scope.launch {
+                playSingleChannelPattern(
+                    pattern = patternOf(sym),
+                    customUri = beadSettings[sym]?.customSoundUri,
+                    doVibro = vSym != null,
+                    doSound = sSym != null,
+                    doFlash = fSym != null
+                )
+            }
+            return
+        }
+
+        if (vSym != null) {
+            scope.launch {
+                playSingleChannelPattern(patternOf(vSym), null, doVibro = true, doSound = false, doFlash = false)
+            }
+        }
+        if (sSym != null) {
+            scope.launch {
+                playSingleChannelPattern(patternOf(sSym), beadSettings[sSym]?.customSoundUri, doVibro = false, doSound = true, doFlash = false)
+            }
+        }
+        if (fSym != null) {
+            scope.launch {
+                playSingleChannelPattern(patternOf(fSym), null, doVibro = false, doSound = false, doFlash = true)
+            }
         }
     }
 
@@ -527,12 +973,9 @@ fun BeadCounterApp(registerVolumeListener: ((Boolean) -> Unit) -> Unit) {
         val nextCount = count + 1
         updateCount(nextCount)
         if (withResponse) {
-            val landed = engine.evaluate(nextCount).primaryBead
-            val pattern = landed?.let { beadSettings[it]?.pattern }
-                ?: landed?.let { defaultPatternForSymbol(it) }
-                ?: "b"
-            val customUri = landed?.let { beadSettings[it]?.customSoundUri }
-            scope.launch { playPatternResponse(pattern, customUri) }
+            val nextEval = engine.evaluate(nextCount)
+            val routed = resolveMultiTrackOutput(nextEval.activeBeads, globalSettings, beadSettings)
+            triggerRoutedResponse(routed)
         }
     }
 
@@ -542,45 +985,178 @@ fun BeadCounterApp(registerVolumeListener: ((Boolean) -> Unit) -> Unit) {
             stopCustomSound()
             updateCount(count - 1)
             if (withSignal) {
-                scope.launch { playPatternResponse(basePattern, null) }
+                scope.launch {
+                    playSingleChannelPattern(
+                        pattern = basePattern,
+                        customUri = null,
+                        doVibro = globalSettings.vibration,
+                        doSound = globalSettings.sound,
+                        doFlash = globalSettings.flash
+                    )
+                }
             }
         } else {
             stopCustomSound()
             val doubleReversePattern = "$basePattern..$basePattern"
-            scope.launch { playPatternResponse(doubleReversePattern, null) }
+            scope.launch {
+                playSingleChannelPattern(
+                    pattern = doubleReversePattern,
+                    customUri = null,
+                    doVibro = globalSettings.vibration,
+                    doSound = globalSettings.sound,
+                    doFlash = globalSettings.flash
+                )
+            }
         }
     }
 
-    // --- Кнопка громкости ---
-    LaunchedEffect(engine, globalSettings) {
-        registerVolumeListener { isPlus ->
-            if (isPlus) increment() else decrement()
+    LaunchedEffect(engine, globalSettings, beadSettings) {
+        registerVolumeListener { isVolumeDown ->
+            val shouldIncrement = if (globalSettings.invertControls) !isVolumeDown else isVolumeDown
+            if (shouldIncrement) increment() else decrement()
         }
     }
 
-    // --- Освобождение ресурсов ---
     DisposableEffect(Unit) {
         onDispose {
             soundEngine.release()
         }
     }
 
-    val bgMinus = if (globalSettings.nightMode) Color(0xFF1A0A0C) else Color(0xFFFFEBEE)
-    val bgPlus = if (globalSettings.nightMode) Color(0xFF0A1A0E) else Color(0xFFE8F5E9)
+    if (showSettingsDialog) {
+        SettingsScreen(
+            targetRotation = targetRotation,
+            presets = presets,
+            activePresetId = activePreset.id,
+            beadSettings = beadSettings,
+            globalSettings = globalSettings,
+            engine = engine,
+            presetBeadCache = presetBeadCache,
+            onSelectPreset = { selected ->
+                activePresetId = selected.id
+                storage.saveActivePresetId(selected.id)
+                updateCount(0L)
+                showSettingsDialog = false
+            },
+            onAddPreset = { title, rawFormula ->
+                val newPreset = NotationPreset(
+                    id = UUID.randomUUID().toString(),
+                    title = title,
+                    formula = rawFormula
+                )
+                val updated = presets + newPreset
+                presets = updated
+                storage.savePresets(updated)
+                activePresetId = newPreset.id
+                storage.saveActivePresetId(newPreset.id)
+                updateCount(0L)
+                showSettingsDialog = false
+            },
+            onUpdatePreset = { updatedPreset ->
+                val updated = presets.map { if (it.id == updatedPreset.id) updatedPreset else it }
+                presets = updated
+                storage.savePresets(updated)
+                if (activePresetId == updatedPreset.id) updateCount(0L)
+                showSettingsDialog = false
+            },
+            onDeletePreset = { toDelete ->
+                if (presets.size > 1) {
+                    val updated = presets.filter { it.id != toDelete.id }
+                    presets = updated
+                    storage.savePresets(updated)
+                    if (activePresetId == toDelete.id) {
+                        activePresetId = updated.first().id
+                        storage.saveActivePresetId(activePresetId)
+                        updateCount(0L)
+                    }
+                }
+            },
+            hasDeletedDefaults = storage.hasDeletedDefaults(presets),
+            isPresetModified = { preset -> storage.isDefaultPresetModified(preset) },
+            onRestoreSinglePreset = { presetId ->
+                presets = storage.restoreSingleDefaultPreset(presetId, presets)
+                if (activePresetId == presetId) updateCount(0L)
+            },
+            onRestoreDeletedDefaults = {
+                presets = storage.restoreDeletedDefaultPresets(presets)
+            },
+            onResetCounter = {
+                updateCount(0L)
+                showSettingsDialog = false
+            },
+            onUpdateBeadSetting = { setting ->
+                val updated = beadSettings.toMutableMap()
+                updated[setting.symbol] = setting
+                beadSettings = updated
+                storage.saveBeadSettings(updated)
+            },
+            onDeleteBeadSetting = { symbol ->
+                val updated = beadSettings.toMutableMap()
+                updated.remove(symbol)
+                beadSettings = updated
+                storage.saveBeadSettings(updated)
+            },
+            onUpdateGlobalSettings = { gs ->
+                globalSettings = gs
+                storage.saveGlobalSettings(gs)
+            },
+            onTestBead = { setting ->
+                val uri = setting.customSoundUri
+                scope.launch {
+                    playSingleChannelPattern(
+                        pattern = setting.pattern,
+                        customUri = uri,
+                        doVibro = globalSettings.vibration,
+                        doSound = globalSettings.sound,
+                        doFlash = globalSettings.flash
+                    )
+                }
+            },
+            onTestPattern = { pattern ->
+                scope.launch {
+                    playSingleChannelPattern(
+                        pattern = pattern,
+                        customUri = null,
+                        doVibro = globalSettings.vibration,
+                        doSound = globalSettings.sound,
+                        doFlash = globalSettings.flash
+                    )
+                }
+            },
+            onDismiss = { showSettingsDialog = false }
+        )
+        return
+    }
+    val baseMinusColor = Color(globalSettings.minusColorHex)
+    val basePlusColor = Color(globalSettings.plusColorHex)
+    val bgMinus = if (globalSettings.nightMode) lerp(Color.Black, baseMinusColor, 0.14f) else baseMinusColor
+    val bgPlus = if (globalSettings.nightMode) lerp(Color.Black, basePlusColor, 0.14f) else basePlusColor
     val textMain = if (globalSettings.nightMode) Color(0xFFBBBBBB) else Color.Black
+
+    val minusWeight = globalSettings.minusZoneRatio.coerceIn(0.1f, 0.9f)
+    val plusWeight = (1f - minusWeight).coerceIn(0.1f, 0.9f)
+
+    val topWeight = if (globalSettings.invertControls) plusWeight else minusWeight
+    val bottomWeight = if (globalSettings.invertControls) minusWeight else plusWeight
+    val topColor = if (globalSettings.invertControls) bgPlus else bgMinus
+    val bottomColor = if (globalSettings.invertControls) bgMinus else bgPlus
+    val onTopTap: () -> Unit = { if (globalSettings.invertControls) increment() else decrement() }
+    val onBottomTap: () -> Unit = { if (globalSettings.invertControls) decrement() else increment() }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .pointerInput(engine, globalSettings) {
+            .pointerInput(engine, globalSettings, beadSettings) {
                 var netDragY = 0f
                 var detectedVerticalDirection = 0
                 val earlyThreshold = 25f
                 val commitThreshold = 130f
+
                 var horizPhase = 0
                 var firstHorizDir = 0
                 var legDist = 0f
                 val horizLegThreshold = 75f
+
                 detectDragGestures(
                     onDragStart = {
                         netDragY = 0f
@@ -617,15 +1193,14 @@ fun BeadCounterApp(registerVolumeListener: ((Boolean) -> Unit) -> Unit) {
                                 }
                             }
                         }
+
                         if (horizPhase == 0 || legDist < horizLegThreshold) {
                             netDragY += dragAmount.y
                             if (detectedVerticalDirection == 0 && abs(netDragY) > earlyThreshold) {
-                                if (netDragY > 0) {
-                                    detectedVerticalDirection = 1
-                                    if (globalSettings.vibration) startSwipeVibro(vibrator, forward = true)
-                                } else {
-                                    detectedVerticalDirection = -1
-                                    if (globalSettings.vibration) startSwipeVibro(vibrator, forward = false)
+                                val isMovingForward = if (globalSettings.invertControls) netDragY < 0 else netDragY > 0
+                                detectedVerticalDirection = if (isMovingForward) 1 else -1
+                                if (globalSettings.vibration) {
+                                    startSwipeVibro(vibrator, forward = isMovingForward)
                                 }
                             }
                         }
@@ -634,19 +1209,17 @@ fun BeadCounterApp(registerVolumeListener: ((Boolean) -> Unit) -> Unit) {
                         vibrator.cancel()
                         if (horizPhase == 2 && legDist >= horizLegThreshold) {
                             showSettingsDialog = true
-                        } else if (detectedVerticalDirection != 0) {
-                            if (netDragY > commitThreshold) {
+                        } else if (detectedVerticalDirection != 0 && abs(netDragY) > commitThreshold) {
+                            val isCommitForward = if (globalSettings.invertControls) netDragY < -commitThreshold else netDragY > commitThreshold
+                            if (isCommitForward) {
                                 increment(withResponse = false)
                                 scope.launch {
                                     delay(180L)
-                                    val landed = engine.evaluate(count).primaryBead
-                                    val pattern = landed?.let { beadSettings[it]?.pattern }
-                                        ?: landed?.let { defaultPatternForSymbol(it) }
-                                        ?: "b"
-                                    val customUri = landed?.let { beadSettings[it]?.customSoundUri }
-                                    playPatternResponse(pattern, customUri)
+                                    val landedEval = engine.evaluate(count)
+                                    val routed = resolveMultiTrackOutput(landedEval.activeBeads, globalSettings, beadSettings)
+                                    triggerRoutedResponse(routed)
                                 }
-                            } else if (netDragY < -commitThreshold) {
+                            } else {
                                 decrement(withSignal = count == 0L)
                             }
                         }
@@ -657,139 +1230,183 @@ fun BeadCounterApp(registerVolumeListener: ((Boolean) -> Unit) -> Unit) {
                 )
             }
     ) {
+        if (globalSettings.smoothGradient) {
+            val split = topWeight.coerceIn(0.15f, 0.85f)
+            val transitionHalf = 0.12f
+            val stop1 = (split - transitionHalf).coerceAtLeast(0f)
+            val stop2 = (split + transitionHalf).coerceAtMost(1f)
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.verticalGradient(
+                            0.0f to topColor,
+                            stop1 to topColor,
+                            stop2 to bottomColor,
+                            1.0f to bottomColor
+                        )
+                    )
+            )
+        }
+
         Column(modifier = Modifier.fillMaxSize()) {
-            // ВЕРХНЯЯ ТРЕТЬ — МИНУС
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f)
-                    .background(bgMinus)
-                    .pointerInput(engine, globalSettings) {
-                        detectTapGestures(onTap = { decrement() })
+                    .weight(topWeight)
+                    .background(if (globalSettings.smoothGradient) Color.Transparent else topColor)
+                    .pointerInput(engine, globalSettings, beadSettings) {
+                        detectTapGestures(onTap = { onTopTap() })
                     }
             )
-            HorizontalDivider(thickness = 2.dp, color = Color.Gray.copy(alpha = 0.4f))
-            // НИЖНИЕ ДВЕ ТРЕТИ — ПЛЮС
+            if (!globalSettings.smoothGradient) {
+                HorizontalDivider(thickness = 2.dp, color = Color.Gray.copy(alpha = 0.4f))
+            }
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(2f)
-                    .background(bgPlus)
-                    .pointerInput(engine, globalSettings) {
-                        detectTapGestures(onTap = { increment() })
+                    .weight(bottomWeight)
+                    .background(if (globalSettings.smoothGradient) Color.Transparent else bottomColor)
+                    .pointerInput(engine, globalSettings, beadSettings) {
+                        detectTapGestures(onTap = { onBottomTap() })
                     }
             )
         }
 
-        // Верхняя плашка с заголовком и счётчиками
-        // До активной бусины — обычный цвет, она сама — жирная, после — бледный.
         val fullColor = if (globalSettings.nightMode) Color(0xFFCCCCCC) else Color.Black
         val dimColor = if (globalSettings.nightMode) Color(0xFF666666) else Color(0xFF999999)
+        val isLandscape = targetRotation == 90f || targetRotation == 270f
 
-        Column(
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .fillMaxWidth()
-                .statusBarsPadding()
-                .pointerInput(engine, globalSettings) {
-                    detectTapGestures(onTap = { decrement() })
-                }
-                .padding(horizontal = 16.dp, vertical = 12.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
+        BoxWithConstraints(
+            modifier = Modifier.fillMaxSize(),
+            contentAlignment = Alignment.Center
         ) {
-            Text(
-                text = activePreset.title,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = if (globalSettings.nightMode) Color(0xFF888888) else Color.DarkGray
-            )
-            Spacer(modifier = Modifier.height(6.dp))
-            evalResult.tracks.forEach { trackEval ->
-                val spans = formatCounterSpans(trackEval.state)
-                val firstHighlight = spans.indexOfFirst { it.highlight }
-                val lastHighlight = spans.indexOfLast { it.highlight }
+            val overlayWidth = if (isLandscape) maxHeight else maxWidth
+            val overlayHeight = if (isLandscape) maxWidth else maxHeight
 
-                val annotated = buildAnnotatedString {
-                    spans.forEachIndexed { idx, span ->
-                        val style = when {
-                            firstHighlight == -1 -> SpanStyle(
-                                fontWeight = FontWeight.Normal,
-                                color = fullColor
-                            )
-                            idx < firstHighlight -> SpanStyle(
-                                fontWeight = FontWeight.Normal,
-                                color = fullColor
-                            )
-                            span.highlight -> SpanStyle(
-                                fontWeight = FontWeight.Bold,
-                                color = fullColor
-                            )
-                            idx > lastHighlight -> SpanStyle(
-                                fontWeight = FontWeight.Normal,
-                                color = dimColor
-                            )
-                            else -> SpanStyle(
-                                fontWeight = FontWeight.Normal,
-                                color = dimColor
-                            )
+            Box(
+                modifier = Modifier
+                    .requiredWidth(overlayWidth)
+                    .requiredHeight(overlayHeight)
+                    .graphicsLayer { rotationZ = animatedRotation }
+            ) {
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .fillMaxWidth()
+                        .then(if (!isLandscape) Modifier.statusBarsPadding() else Modifier)
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text(
+                        text = activePreset.title,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (globalSettings.nightMode) Color(0xFF888888) else Color.DarkGray
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    evalResult.tracks.forEach { trackEval ->
+                        val spans = formatCounterSpans(trackEval.state)
+                        val firstHighlight = spans.indexOfFirst { it.highlight }
+                        val lastHighlight = spans.indexOfLast { it.highlight }
+
+                        val annotated = buildAnnotatedString {
+                            spans.forEachIndexed { idx, span ->
+                                val style = when {
+                                    firstHighlight == -1 || idx < firstHighlight -> SpanStyle(
+                                        fontWeight = FontWeight.Normal,
+                                        color = fullColor
+                                    )
+                                    span.highlight -> SpanStyle(
+                                        fontWeight = FontWeight.Bold,
+                                        color = fullColor
+                                    )
+                                    idx > lastHighlight -> SpanStyle(
+                                        fontWeight = FontWeight.Normal,
+                                        color = dimColor
+                                    )
+                                    else -> SpanStyle(
+                                        fontWeight = FontWeight.Normal,
+                                        color = dimColor
+                                    )
+                                }
+                                withStyle(style) { append(span.text) }
+                            }
                         }
-                        withStyle(style) { append(span.text) }
+                        Text(
+                            text = annotated,
+                            fontSize = 14.sp,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 2.dp)
+                        )
                     }
                 }
-                Text(
-                    text = annotated,
-                    fontSize = 14.sp,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 2.dp)
-                )
-            }
-        }
-
-        // Центральный блок
-        Row(
-            modifier = Modifier
-                .align(BiasAlignment(0f, -0.33f))
-                .fillMaxWidth()
-                .padding(horizontal = 24.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Surface(
-                color = Color.White.copy(alpha = if (globalSettings.nightMode) 0.2f else 0.8f),
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.size(48.dp)
-            ) {
-                Box(contentAlignment = Alignment.Center) {
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .padding(horizontal = 24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
                     Text(
-                        text = evalResult.primaryBead ?: "-",
-                        fontSize = 18.sp,
+                        text = count.toString(),
+                        fontSize = 72.sp,
                         fontWeight = FontWeight.Bold,
-                        color = when (evalResult.primaryBead) {
-                            "GG" -> Color(0xFF880E4F)
-                            "G" -> Color(0xFFD32F2F)
-                            "B" -> Color(0xFF1976D2)
-                            else -> if (globalSettings.nightMode) Color(0xFFAAAAAA) else Color.DarkGray
-                        }
+                        color = textMain,
+                        textAlign = TextAlign.Center
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = if (isLandscape) "Свайп ↑↓ настройки" else "Свайп ←→ настройки",
+                        fontSize = 14.sp,
+                        textAlign = TextAlign.Center,
+                        color = if (globalSettings.nightMode) Color(0xFF888888) else Color.DarkGray
                     )
                 }
+                val displayBeads = routedOutput.displayBeads
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .then(if (!isLandscape) Modifier.navigationBarsPadding() else Modifier)
+                        .padding(horizontal = 16.dp, vertical = 16.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    if (displayBeads.isEmpty()) {
+                        Text(
+                            text = "—",
+                            fontSize = 24.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = beadColorForSymbol(null, globalSettings.nightMode),
+                            textAlign = TextAlign.Center
+                        )
+                    } else {
+                        val symbolLine = buildAnnotatedString {
+                            displayBeads.forEachIndexed { idx, sym ->
+                                if (idx > 0) {
+                                    withStyle(SpanStyle(color = dimColor, fontWeight = FontWeight.Normal)) {
+                                        append("  ·  ")
+                                    }
+                                }
+                                withStyle(
+                                    SpanStyle(
+                                        color = beadColorForSymbol(sym, globalSettings.nightMode),
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                ) {
+                                    append(sym)
+                                }
+                            }
+                        }
+                        Text(
+                            text = symbolLine,
+                            fontSize = 24.sp,
+                            textAlign = TextAlign.Center,
+                            maxLines = 2
+                        )
+                    }
+                }
             }
-            Text(
-                text = count.toString(),
-                fontSize = 72.sp,
-                fontWeight = FontWeight.Bold,
-                color = textMain
-            )
-            Text(
-                text = "Свайп ←→\nнастройки",
-                fontSize = 11.sp,
-                lineHeight = 13.sp,
-                textAlign = TextAlign.Center,
-                color = if (globalSettings.nightMode) Color(0xFF777777) else Color.DarkGray,
-                modifier = Modifier.width(68.dp)
-            )
         }
-
-        // Световая вспышка поверх всего
         if (globalSettings.flash && flashVisible) {
             Box(
                 modifier = Modifier
@@ -798,94 +1415,7 @@ fun BeadCounterApp(registerVolumeListener: ((Boolean) -> Unit) -> Unit) {
             )
         }
     }
-
-    if (showSettingsDialog) {
-        SettingsDialog(
-            presets = presets,
-            activePresetId = activePreset.id,
-            beadSettings = beadSettings,
-            globalSettings = globalSettings,
-            engine = engine,
-            presetBeadCache = presetBeadCache,
-            onSelectPreset = { selected ->
-                activePresetId = selected.id
-                storage.saveActivePresetId(selected.id)
-                updateCount(0L)
-                showSettingsDialog = false
-            },
-            onAddPreset = { title, formula ->
-                val newPreset = NotationPreset(
-                    id = UUID.randomUUID().toString(),
-                    title = title,
-                    formula = formula
-                )
-                val updated = presets + newPreset
-                presets = updated
-                storage.savePresets(updated)
-                activePresetId = newPreset.id
-                storage.saveActivePresetId(newPreset.id)
-                updateCount(0L)
-                showSettingsDialog = false
-            },
-            onUpdatePreset = { updatedPreset ->
-                val updated = presets.map { if (it.id == updatedPreset.id) updatedPreset else it }
-                presets = updated
-                storage.savePresets(updated)
-                if (activePresetId == updatedPreset.id) updateCount(0L)
-                showSettingsDialog = false
-            },
-            onDeletePreset = { toDelete ->
-                if (presets.size > 1) {
-                    val updated = presets.filter { it.id != toDelete.id }
-                    presets = updated
-                    storage.savePresets(updated)
-                    if (activePresetId == toDelete.id) {
-                        activePresetId = updated.first().id
-                        storage.saveActivePresetId(activePresetId)
-                        updateCount(0L)
-                    }
-                }
-            },
-            onResetCounter = {
-                updateCount(0L)
-                showSettingsDialog = false
-            },
-            onUpdateBeadSetting = { setting ->
-                val updated = beadSettings.toMutableMap()
-                updated[setting.symbol] = setting
-                beadSettings = updated
-                storage.saveBeadSettings(updated)
-            },
-            onDeleteBeadSetting = { symbol ->
-                val updated = beadSettings.toMutableMap()
-                updated.remove(symbol)
-                beadSettings = updated
-                storage.saveBeadSettings(updated)
-            },
-            onUpdateGlobalSettings = { gs ->
-                globalSettings = gs
-                storage.saveGlobalSettings(gs)
-            },
-            onTestBead = { setting ->
-                val uri = setting.customSoundUri
-                scope.launch {
-                    playPatternResponse(setting.pattern, uri)
-                }
-            },
-            onTestPattern = { pattern ->
-                scope.launch {
-                    playPatternResponse(pattern, null)
-                }
-            },
-            onDismiss = { showSettingsDialog = false }
-        )
-    }
 }
-
-// ============================================================
-//  ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ВИБРАЦИИ
-// ============================================================
-
 fun vibrateSingle(durationMs: Long, vibrator: Vibrator) {
     try {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -898,7 +1428,6 @@ fun vibrateSingle(durationMs: Long, vibrator: Vibrator) {
         }
     } catch (_: Exception) {}
 }
-
 fun startSwipeVibro(vibrator: Vibrator, forward: Boolean) {
     try {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -920,13 +1449,14 @@ fun startSwipeVibro(vibrator: Vibrator, forward: Boolean) {
         }
     } catch (_: Exception) {}
 }
-
 // ============================================================
-//  ДИАЛОГ НАСТРОЕК С ДВУМЯ ВКЛАДКАМИ
+//  ПОЛНОЭКРАННЫЙ ЭКРАН НАСТРОЕК С ТРЕМЯ ВКЛАДКАМИ
 // ============================================================
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SettingsDialog(
+fun SettingsScreen(
+    targetRotation: Float,
     presets: List<NotationPreset>,
     activePresetId: String,
     beadSettings: Map<String, BeadSettings>,
@@ -937,6 +1467,10 @@ fun SettingsDialog(
     onAddPreset: (String, String) -> Unit,
     onUpdatePreset: (NotationPreset) -> Unit,
     onDeletePreset: (NotationPreset) -> Unit,
+    hasDeletedDefaults: Boolean,
+    isPresetModified: (NotationPreset) -> Boolean,
+    onRestoreSinglePreset: (String) -> Unit,
+    onRestoreDeletedDefaults: () -> Unit,
     onResetCounter: () -> Unit,
     onUpdateBeadSetting: (BeadSettings) -> Unit,
     onDeleteBeadSetting: (String) -> Unit,
@@ -945,23 +1479,32 @@ fun SettingsDialog(
     onTestPattern: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
-    var activeTab by remember { mutableStateOf(0) }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text("Настройки", fontSize = 20.sp, fontWeight = FontWeight.Bold)
-                TextButton(onClick = onResetCounter) {
-                    Text("↺ Сброс на 0", fontSize = 13.sp)
-                }
+    BackHandler(onBack = onDismiss)
+    var activeTab by remember { mutableIntStateOf(0) }
+
+    RotatedContainer(targetRotation = targetRotation) {
+        Scaffold(
+            topBar = {
+                TopAppBar(
+                    title = { Text("Настройки", fontWeight = FontWeight.Bold) },
+                    navigationIcon = {
+                        IconButton(onClick = onDismiss) {
+                            Text("←", fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                        }
+                    },
+                    actions = {
+                        TextButton(onClick = onResetCounter) {
+                            Text("↺ Сброс на 0", fontSize = 13.sp)
+                        }
+                    }
+                )
             }
-        },
-        text = {
-            Column(modifier = Modifier.fillMaxWidth()) {
+        ) { innerPadding ->
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+            ) {
                 PrimaryTabRow(selectedTabIndex = activeTab) {
                     Tab(
                         selected = activeTab == 0,
@@ -973,38 +1516,264 @@ fun SettingsDialog(
                         onClick = { activeTab = 1 },
                         text = { Text("Бусины", fontSize = 13.sp) }
                     )
+                    Tab(
+                        selected = activeTab == 2,
+                        onClick = { activeTab = 2 },
+                        text = { Text("Вид", fontSize = 13.sp) }
+                    )
                 }
-                Spacer(modifier = Modifier.height(8.dp))
-                if (activeTab == 0) {
-                    NotationsTab(
-                        presets = presets,
-                        activePresetId = activePresetId,
-                        onSelectPreset = onSelectPreset,
-                        onAddPreset = onAddPreset,
-                        onUpdatePreset = onUpdatePreset,
-                        onDeletePreset = onDeletePreset
-                    )
-                } else {
-                    BeadsTab(
-                        presetBeadCache = presetBeadCache,
-                        beadSettings = beadSettings,
-                        globalSettings = globalSettings,
-                        engine = engine,
-                        onUpdateBeadSetting = onUpdateBeadSetting,
-                        onDeleteBeadSetting = onDeleteBeadSetting,
-                        onUpdateGlobalSettings = onUpdateGlobalSettings,
-                        onTestBead = onTestBead,
-                        onTestPattern = onTestPattern
-                    )
+
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 16.dp, vertical = 12.dp)
+                ) {
+                    when (activeTab) {
+                        0 -> NotationsTab(
+                            presets = presets,
+                            activePresetId = activePresetId,
+                            onSelectPreset = onSelectPreset,
+                            onAddPreset = onAddPreset,
+                            onUpdatePreset = onUpdatePreset,
+                            onDeletePreset = onDeletePreset,
+                            hasDeletedDefaults = hasDeletedDefaults,
+                            isPresetModified = isPresetModified,
+                            onRestoreSinglePreset = onRestoreSinglePreset,
+                            onRestoreDeletedDefaults = onRestoreDeletedDefaults
+                        )
+                        1 -> BeadsTab(
+                            presetBeadCache = presetBeadCache,
+                            beadSettings = beadSettings,
+                            globalSettings = globalSettings,
+                            engine = engine,
+                            onUpdateBeadSetting = onUpdateBeadSetting,
+                            onDeleteBeadSetting = onDeleteBeadSetting,
+                            onUpdateGlobalSettings = onUpdateGlobalSettings,
+                            onTestBead = onTestBead,
+                            onTestPattern = onTestPattern
+                        )
+                        2 -> AppearanceTab(
+                            globalSettings = globalSettings,
+                            onUpdateGlobalSettings = onUpdateGlobalSettings
+                        )
+                    }
                 }
             }
-        },
-        confirmButton = {
-            TextButton(onClick = onDismiss) { Text("Закрыть") }
         }
-    )
+    }
 }
 
+@Composable
+fun AppearanceTab(
+    globalSettings: GlobalSettings,
+    onUpdateGlobalSettings: (GlobalSettings) -> Unit
+) {
+    val minusPercent = (globalSettings.minusZoneRatio * 100).toInt()
+    val plusPercent = 100 - minusPercent
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+    ) {
+        Text("Расположение управления:", fontSize = 13.sp, color = Color.Gray)
+        Spacer(modifier = Modifier.height(4.dp))
+        ToggleRow(
+            label = if (globalSettings.invertControls)
+                "Сверху «+» / Снизу «−»\n(Громкость + вверх, − вниз)"
+            else
+                "Сверху «−» / Снизу «+»\n(Громкость − вверх, + вниз)",
+            checked = globalSettings.invertControls
+        ) {
+            onUpdateGlobalSettings(globalSettings.copy(invertControls = it))
+        }
+
+        HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+
+        Text(
+            text = "Размер зон: «−» $minusPercent% / «+» $plusPercent%",
+            fontSize = 13.sp,
+            color = Color.Gray
+        )
+        Slider(
+            value = globalSettings.minusZoneRatio,
+            onValueChange = { raw ->
+                val snapped = (Math.round(raw * 20f) / 20f).coerceIn(0.1f, 0.9f)
+                onUpdateGlobalSettings(globalSettings.copy(minusZoneRatio = snapped))
+            },
+            valueRange = 0.1f..0.9f
+        )
+
+        ToggleRow(
+            label = "Плавный переход между зонами",
+            checked = globalSettings.smoothGradient
+        ) {
+            onUpdateGlobalSettings(globalSettings.copy(smoothGradient = it))
+        }
+
+        HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+
+        Text("Цвет зоны уменьшения («−»):", fontSize = 13.sp, color = Color.Gray)
+        Spacer(modifier = Modifier.height(6.dp))
+        TwoStepColorPicker(
+            selectedHex = globalSettings.minusColorHex,
+            onSelect = { hex ->
+                onUpdateGlobalSettings(globalSettings.copy(minusColorHex = hex))
+            }
+        )
+
+        Spacer(modifier = Modifier.height(14.dp))
+
+        Text("Цвет зоны увеличения («+»):", fontSize = 13.sp, color = Color.Gray)
+        Spacer(modifier = Modifier.height(6.dp))
+        TwoStepColorPicker(
+            selectedHex = globalSettings.plusColorHex,
+            onSelect = { hex ->
+                onUpdateGlobalSettings(globalSettings.copy(plusColorHex = hex))
+            }
+        )
+
+        Spacer(modifier = Modifier.height(16.dp))
+
+        OutlinedButton(
+            onClick = {
+                onUpdateGlobalSettings(
+                    globalSettings.copy(
+                        invertControls = false,
+                        minusZoneRatio = 0.33f,
+                        minusColorHex = 0xFFFFEBEE,
+                        plusColorHex = 0xFFE8F5E9,
+                        smoothGradient = false
+                    )
+                )
+            },
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("↺ Сбросить вид по умолчанию", fontSize = 12.sp)
+        }
+        Spacer(modifier = Modifier.height(32.dp))
+    }
+}
+
+@Composable
+fun TwoStepColorPicker(
+    selectedHex: Long,
+    onSelect: (Long) -> Unit
+) {
+    val baseHues = listOf(
+        "Красный" to 0f,
+        "Янтарный" to 35f,
+        "Зелёный" to 130f,
+        "Бирюзовый" to 175f,
+        "Синий" to 210f,
+        "Фиолетовый" to 275f,
+        "Серый" to -1f
+    )
+
+    fun shadesForHue(hue: Float): List<Long> {
+        val steps = listOf(
+            0.06f to 0.98f,
+            0.12f to 0.96f,
+            0.20f to 0.94f,
+            0.30f to 0.90f,
+            0.40f to 0.85f,
+            0.50f to 0.78f
+        )
+        return steps.map { (sat, value) ->
+            val color = if (hue < 0f) {
+                val gray = 1f - sat * 0.65f
+                Color(gray, gray, gray)
+            } else {
+                Color.hsv(hue = hue, saturation = sat, value = value)
+            }
+            (color.value shr 32).toLong()
+        }
+    }
+
+    val initialHue = remember(selectedHex) {
+        val c = Color(selectedHex)
+        val hsv = FloatArray(3)
+        android.graphics.Color.RGBToHSV(
+            (c.red * 255).toInt(),
+            (c.green * 255).toInt(),
+            (c.blue * 255).toInt(),
+            hsv
+        )
+        if (hsv[1] < 0.04f) -1f
+        else baseHues.filter { it.second >= 0f }
+            .minByOrNull { abs(it.second - hsv[0]) }?.second ?: 0f
+    }
+
+    var activeHue by remember(selectedHex) { mutableFloatStateOf(initialHue) }
+    val currentShades = remember(activeHue) { shadesForHue(activeHue) }
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            baseHues.forEach { (_, hue) ->
+                val isBaseSelected = hue == activeHue
+                val previewColor = if (hue < 0f) Color(0xFF90A4AE)
+                else Color.hsv(hue = hue, saturation = 0.55f, value = 0.90f)
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .background(previewColor)
+                        .border(
+                            width = if (isBaseSelected) 2.5.dp else 1.dp,
+                            color = if (isBaseSelected) Color.Black else Color.Gray.copy(alpha = 0.4f),
+                            shape = CircleShape
+                        )
+                        .clickable {
+                            activeHue = hue
+                            onSelect(shadesForHue(hue)[1])
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (isBaseSelected) {
+                        Box(
+                            modifier = Modifier
+                                .size(10.dp)
+                                .clip(CircleShape)
+                                .background(Color.White)
+                        )
+                    }
+                }
+            }
+        }
+        Spacer(modifier = Modifier.height(10.dp))
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(38.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .border(1.dp, Color.Gray.copy(alpha = 0.4f), RoundedCornerShape(10.dp))
+        ) {
+            currentShades.forEach { shadeHex ->
+                val isShadeSelected = shadeHex == selectedHex
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .background(Color(shadeHex))
+                        .clickable { onSelect(shadeHex) },
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (isShadeSelected) {
+                        Text(
+                            text = "✓",
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.Black
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
 @Composable
 fun NotationsTab(
     presets: List<NotationPreset>,
@@ -1012,172 +1781,366 @@ fun NotationsTab(
     onSelectPreset: (NotationPreset) -> Unit,
     onAddPreset: (String, String) -> Unit,
     onUpdatePreset: (NotationPreset) -> Unit,
-    onDeletePreset: (NotationPreset) -> Unit
+    onDeletePreset: (NotationPreset) -> Unit,
+    hasDeletedDefaults: Boolean,
+    isPresetModified: (NotationPreset) -> Boolean,
+    onRestoreSinglePreset: (String) -> Unit,
+    onRestoreDeletedDefaults: () -> Unit
 ) {
+    var isEditorOpen by remember { mutableStateOf(false) }
     var editingPresetId by remember { mutableStateOf<String?>(null) }
     var newTitle by remember { mutableStateOf("") }
-    var newFormula by remember { mutableStateOf("") }
+    var formulaField by remember { mutableStateOf(TextFieldValue("")) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
-
-    Column(modifier = Modifier.fillMaxWidth()) {
-        Text("Выберите схему:", fontSize = 13.sp, color = Color.Gray)
-        Spacer(modifier = Modifier.height(4.dp))
-        LazyColumn(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(max = 160.dp)
-        ) {
-            items(presets) { preset ->
-                val isSelected = preset.id == activePresetId
-                val isEditing = preset.id == editingPresetId
-                Surface(
-                    color = when {
-                        isEditing -> Color(0xFFFFF9C4)
-                        isSelected -> Color(0xFFE3F2FD)
-                        else -> Color(0xFFF5F5F5)
-                    },
-                    shape = RoundedCornerShape(8.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 3.dp)
-                        .clickable { onSelectPreset(preset) }
-                ) {
-                    Row(
-                        modifier = Modifier.padding(10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = preset.title,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 14.sp,
-                                color = Color.Black
-                            )
-                            Text(
-                                text = preset.formula,
-                                fontSize = 11.sp,
-                                color = Color.DarkGray,
-                                maxLines = 2
-                            )
-                        }
-                        Row {
-                            IconButton(
-                                onClick = {
-                                    editingPresetId = preset.id
-                                    newTitle = preset.title
-                                    newFormula = preset.formula
-                                    errorMessage = null
-                                },
-                                modifier = Modifier.size(32.dp)
+    var pendingDeletePresetId by remember { mutableStateOf<String?>(null) }
+    var pendingRestorePresetId by remember { mutableStateOf<String?>(null) }
+    BackHandler(enabled = isEditorOpen) {
+        isEditorOpen = false
+        editingPresetId = null
+        errorMessage = null
+    }
+    fun insertAtCursor(snippet: String) {
+        val text = formulaField.text
+        val sel = formulaField.selection
+        val start = sel.min.coerceIn(0, text.length)
+        val end = sel.max.coerceIn(0, text.length)
+        val updatedText = text.substring(0, start) + snippet + text.substring(end)
+        val newCursor = start + snippet.length
+        formulaField = TextFieldValue(
+            text = updatedText,
+            selection = TextRange(newCursor)
+        )
+        errorMessage = null
+    }
+    if (!isEditorOpen) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            Button(
+                onClick = {
+                    pendingDeletePresetId = null
+                    pendingRestorePresetId = null
+                    editingPresetId = null
+                    newTitle = ""
+                    formulaField = TextFieldValue("")
+                    errorMessage = null
+                    isEditorOpen = true
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(46.dp)
+            ) {
+                Text("+ Добавить новую схему", fontSize = 14.sp)
+            }
+            Spacer(modifier = Modifier.height(10.dp))
+            Text("Сохранённые схемы:", fontSize = 13.sp, color = Color.Gray)
+            Spacer(modifier = Modifier.height(6.dp))
+            LazyColumn(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                items(presets) { preset ->
+                    val isSelected = preset.id == activePresetId
+                    val isPendingDelete = pendingDeletePresetId == preset.id
+                    val isPendingRestore = pendingRestorePresetId == preset.id
+                    when {
+                        isPendingDelete -> {
+                            Surface(
+                                color = Color(0xFFFFEBEE),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.fillMaxWidth()
                             ) {
-                                Text("✎", color = Color.DarkGray, fontSize = 16.sp)
-                            }
-                            if (presets.size > 1) {
-                                IconButton(
-                                    onClick = {
-                                        if (editingPresetId == preset.id) {
-                                            editingPresetId = null
-                                            newTitle = ""
-                                            newFormula = ""
+                                Column(modifier = Modifier.padding(12.dp)) {
+                                    Text(
+                                        text = "Удалить схему «${preset.title}»?",
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 14.sp,
+                                        color = Color(0xFFB71C1C)
+                                    )
+                                    Text(
+                                        text = "Это действие нельзя отменить.",
+                                        fontSize = 12.sp,
+                                        color = Color(0xFF7F0000)
+                                    )
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.End
+                                    ) {
+                                        TextButton(onClick = { pendingDeletePresetId = null }) {
+                                            Text("Отмена", fontSize = 13.sp)
                                         }
-                                        onDeletePreset(preset)
-                                    },
-                                    modifier = Modifier.size(32.dp)
+                                        TextButton(
+                                            onClick = {
+                                                onDeletePreset(preset)
+                                                pendingDeletePresetId = null
+                                            }
+                                        ) {
+                                            Text(
+                                                text = "Удалить",
+                                                fontSize = 13.sp,
+                                                color = Color(0xFFB71C1C),
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        isPendingRestore -> {
+                            Surface(
+                                color = Color(0xFFE3F2FD),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(modifier = Modifier.padding(12.dp)) {
+                                    Text(
+                                        text = "Сбросить «${preset.title}» к исходному виду?",
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 14.sp,
+                                        color = Color(0xFF0D47A1)
+                                    )
+                                    Text(
+                                        text = "Ваши изменения в этой схеме будут заменены стандартной версией.",
+                                        fontSize = 12.sp,
+                                        color = Color(0xFF1565C0)
+                                    )
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.End
+                                    ) {
+                                        TextButton(onClick = { pendingRestorePresetId = null }) {
+                                            Text("Отмена", fontSize = 13.sp)
+                                        }
+                                        TextButton(
+                                            onClick = {
+                                                onRestoreSinglePreset(preset.id)
+                                                pendingRestorePresetId = null
+                                            }
+                                        ) {
+                                            Text(
+                                                text = "Восстановить",
+                                                fontSize = 13.sp,
+                                                color = Color(0xFF0D47A1),
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        else -> {
+                            Surface(
+                                color = if (isSelected) Color(0xFFE3F2FD) else Color(0xFFF5F5F5),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        pendingDeletePresetId = null
+                                        pendingRestorePresetId = null
+                                        onSelectPreset(preset)
+                                    }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
                                 ) {
-                                    Text("✕", color = Color.Gray, fontSize = 16.sp)
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = preset.title,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 15.sp,
+                                            color = Color.Black
+                                        )
+                                        Spacer(modifier = Modifier.height(2.dp))
+                                        Text(
+                                            text = normalizeFormula(preset.formula),
+                                            fontSize = 12.sp,
+                                            color = Color.DarkGray,
+                                            maxLines = 2
+                                        )
+                                    }
+                                    Row {
+                                        if (isPresetModified(preset)) {
+                                            IconButton(
+                                                onClick = {
+                                                    pendingDeletePresetId = null
+                                                    pendingRestorePresetId = preset.id
+                                                }
+                                            ) {
+                                                Text("↺", color = Color(0xFF1976D2), fontSize = 18.sp)
+                                            }
+                                        }
+                                        IconButton(
+                                            onClick = {
+                                                pendingDeletePresetId = null
+                                                pendingRestorePresetId = null
+                                                editingPresetId = preset.id
+                                                newTitle = preset.title
+                                                formulaField = TextFieldValue(
+                                                    text = preset.formula,
+                                                    selection = TextRange(preset.formula.length)
+                                                )
+                                                errorMessage = null
+                                                isEditorOpen = true
+                                            }
+                                        ) {
+                                            Text("✎", color = Color.DarkGray, fontSize = 18.sp)
+                                        }
+                                        if (presets.size > 1) {
+                                            IconButton(
+                                                onClick = {
+                                                    pendingRestorePresetId = null
+                                                    pendingDeletePresetId = preset.id
+                                                }
+                                            ) {
+                                                Text("✕", color = Color.Gray, fontSize = 18.sp)
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
                 }
+                if (hasDeletedDefaults) {
+                    item {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        OutlinedButton(
+                            onClick = {
+                                pendingDeletePresetId = null
+                                pendingRestorePresetId = null
+                                onRestoreDeletedDefaults()
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("↺ Восстановить удалённые схемы", fontSize = 12.sp)
+                        }
+                    }
+                }
             }
         }
-        HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+    } else {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .imePadding()
         ) {
-            Text(
-                text = if (editingPresetId == null) "Добавить новую:" else "Редактирование:",
-                fontSize = 13.sp,
-                color = if (editingPresetId == null) Color.Gray else Color(0xFF1976D2),
-                fontWeight = if (editingPresetId == null) FontWeight.Normal else FontWeight.SemiBold
-            )
-            if (editingPresetId != null) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 Text(
-                    text = "Отмена",
-                    fontSize = 12.sp,
-                    color = Color.Red,
-                    modifier = Modifier.clickable {
+                    text = if (editingPresetId == null) "Новая схема" else "Редактирование",
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Color(0xFF1976D2)
+                )
+                TextButton(
+                    onClick = {
+                        isEditorOpen = false
                         editingPresetId = null
-                        newTitle = ""
-                        newFormula = ""
                         errorMessage = null
+                    },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                ) {
+                    Text("✕ К списку схем", fontSize = 13.sp, color = Color.Gray)
+                }
+            }
+            OutlinedTextField(
+                value = newTitle,
+                onValueChange = { newTitle = it },
+                label = { Text("Название схемы", fontSize = 12.sp) },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    onClick = { insertAtCursor("  ") },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                    modifier = Modifier.height(32.dp)
+                ) {
+                    Text("⇥ +2 пробела", fontSize = 12.sp)
+                }
+                OutlinedButton(
+                    onClick = {
+                        val text = formulaField.text
+                        val cursor = formulaField.selection.min.coerceIn(0, text.length)
+                        val lineStart = text.lastIndexOf('\n', cursor - 1).let { if (it == -1) 0 else it + 1 }
+                        val currentIndent = text.substring(lineStart, cursor).takeWhile { it == ' ' }
+                        insertAtCursor("\n$currentIndent")
+                    },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                    modifier = Modifier.height(32.dp)
+                ) {
+                    Text("↵ Перенос с отступом", fontSize = 12.sp)
+                }
+            }
+            Spacer(modifier = Modifier.height(6.dp))
+            OutlinedTextField(
+                value = formulaField,
+                onValueChange = {
+                    formulaField = it
+                    errorMessage = null
+                },
+                label = { Text("Формула нотации") },
+                textStyle = LocalTextStyle.current.copy(
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 14.sp,
+                    lineHeight = 20.sp
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+            )
+            if (errorMessage != null) {
+                Text(
+                    text = errorMessage!!,
+                    color = Color.Red,
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(top = 4.dp)
+                )
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+            Button(
+                onClick = {
+                    val title = newTitle.trim().ifEmpty { "Новая схема" }
+                    val rawFormula = formulaField.text
+                    val cleanFormula = normalizeFormula(rawFormula)
+                    try {
+                        val testEngine = NotationEngine(cleanFormula)
+                        testEngine.evaluate(0L)
+                        testEngine.evaluate(1L)
+                        testEngine.evaluate(99L)
+                        if (editingPresetId != null) {
+                            onUpdatePreset(NotationPreset(editingPresetId!!, title, rawFormula))
+                        } else {
+                            onAddPreset(title, rawFormula)
+                        }
+                        isEditorOpen = false
+                        editingPresetId = null
+                        errorMessage = null
+                    } catch (e: Exception) {
+                        errorMessage = "Ошибка в формуле: ${e.message}"
                     }
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(46.dp)
+            ) {
+                Text(
+                    if (editingPresetId == null) "+ Сохранить и выбрать" else "✓ Сохранить изменения",
+                    fontSize = 14.sp
                 )
             }
         }
-        Spacer(modifier = Modifier.height(4.dp))
-        OutlinedTextField(
-            value = newTitle,
-            onValueChange = { newTitle = it },
-            label = { Text("Название", fontSize = 12.sp) },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth()
-        )
-        Spacer(modifier = Modifier.height(4.dp))
-        OutlinedTextField(
-            value = newFormula,
-            onValueChange = {
-                newFormula = it
-                errorMessage = null
-            },
-            label = { Text("Формула", fontSize = 12.sp) },
-            modifier = Modifier.fillMaxWidth()
-        )
-        if (errorMessage != null) {
-            Text(
-                text = errorMessage!!,
-                color = Color.Red,
-                fontSize = 12.sp,
-                modifier = Modifier.padding(top = 4.dp)
-            )
-        }
-        Spacer(modifier = Modifier.height(6.dp))
-        Button(
-            onClick = {
-                val title = newTitle.trim().ifEmpty { "Новая схема" }
-                val formula = newFormula.trim()
-                try {
-                    val testEngine = NotationEngine(formula)
-                    testEngine.evaluate(0L)
-                    testEngine.evaluate(1L)
-                    testEngine.evaluate(99L)
-                    if (editingPresetId != null) {
-                        onUpdatePreset(NotationPreset(editingPresetId!!, title, formula))
-                    } else {
-                        onAddPreset(title, formula)
-                    }
-                    editingPresetId = null
-                    newTitle = ""
-                    newFormula = ""
-                    errorMessage = null
-                } catch (e: Exception) {
-                    errorMessage = "Ошибка в формуле: ${e.message}"
-                }
-            },
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Text(
-                if (editingPresetId == null) "+ Сохранить и выбрать" else "✓ Сохранить изменения",
-                fontSize = 13.sp
-            )
-        }
     }
 }
-
 @Composable
 fun BeadsTab(
     presetBeadCache: Map<String, Pair<String, Set<String>>>,
@@ -1190,9 +2153,6 @@ fun BeadsTab(
     onTestBead: (BeadSettings) -> Unit,
     onTestPattern: (String) -> Unit
 ) {
-    // Все бусины, на которые есть ссылки в любой нотации.
-    // Берём из кэша (парсинг уже выполнен при add/update пресета) + страховка на
-    // случай, если активный движок работает на fallback-формуле (битый пресет).
     val allReferencedSymbols: Set<String> = presetBeadCache.values
         .flatMap { it.second }
         .toSet()
@@ -1200,18 +2160,14 @@ fun BeadsTab(
             try { cached + engine.getAllBeadNames() }
             catch (_: Exception) { cached }
         }
-
     val allSymbols = remember(beadSettings, allReferencedSymbols) {
         (beadSettings.keys + allReferencedSymbols).toSortedSet()
     }
-
     var decPatternText by remember { mutableStateOf(globalSettings.decrementPattern) }
     var pendingDeleteSymbol by remember { mutableStateOf<String?>(null) }
-
     Column(
         modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(max = 400.dp)
+            .fillMaxSize()
             .verticalScroll(rememberScrollState())
     ) {
         Text("Глобальные отклики:", fontSize = 13.sp, color = Color.Gray)
@@ -1229,10 +2185,34 @@ fun BeadsTab(
             onUpdateGlobalSettings(globalSettings.copy(nightMode = it))
         }
         HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+// БЛОК МАРШРУТИЗАЦИИ ТРЕКОВ (МАТРИЦА 3x3)
+        Text("Многотрековость (до 3 треков):", fontSize = 13.sp, color = Color.Gray)
+        Spacer(modifier = Modifier.height(4.dp))
+        ToggleRow("Выбор по весу (авто-приоритет)", globalSettings.autoWeightRouting) {
+            onUpdateGlobalSettings(globalSettings.copy(autoWeightRouting = it))
+        }
+        if (!globalSettings.autoWeightRouting) {
+            TrackRoutingMatrix(
+                globalSettings = globalSettings,
+                onUpdateRouting = { updatedList ->
+                    onUpdateGlobalSettings(globalSettings.copy(trackRouting = updatedList))
+                }
+            )
+            Text(
+                text = "Для схем из 1 трека автоматически работают все включённые каналы.",
+                fontSize = 11.sp,
+                color = Color.Gray,
+                modifier = Modifier.padding(top = 4.dp)
+            )
+        }
+        HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+        val defaultDecPattern = "b.b"
+        val isDecCustomized = decPatternText.trim() != defaultDecPattern
+
         Text("Сигнал уменьшения счётчика:", fontSize = 13.sp, color = Color.Gray)
         Spacer(modifier = Modifier.height(4.dp))
         Surface(
-            color = Color(0xFFF5F5F5),
+            color = if (isDecCustomized) Color(0xFFFFF3E0) else Color(0xFFF5F5F5),
             shape = RoundedCornerShape(8.dp),
             modifier = Modifier.fillMaxWidth()
         ) {
@@ -1250,7 +2230,8 @@ fun BeadsTab(
                     )
                     TextButton(
                         onClick = { onTestPattern(decPatternText) },
-                        modifier = Modifier.height(32.dp)
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                        modifier = Modifier.defaultMinSize(minHeight = 32.dp)
                     ) {
                         Text("▶ Тест", fontSize = 12.sp)
                     }
@@ -1276,18 +2257,45 @@ fun BeadsTab(
                         color = Color.Gray
                     )
                 }
+                if (isDecCustomized) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "≠ по умолчанию: $defaultDecPattern",
+                            fontSize = 11.sp,
+                            color = Color(0xFFE65100),
+                            fontWeight = FontWeight.Medium
+                        )
+                        TextButton(
+                            onClick = {
+                                decPatternText = defaultDecPattern
+                                onUpdateGlobalSettings(globalSettings.copy(decrementPattern = defaultDecPattern))
+                            },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                            modifier = Modifier.defaultMinSize(minHeight = 32.dp)
+                        ) {
+                            Text(
+                                "↺ Сброс по умолчанию",
+                                fontSize = 11.sp,
+                                color = Color(0xFF1976D2)
+                            )
+                        }
+                    }
+                }
             }
         }
         HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
         Text("Бусины и паттерны:", fontSize = 13.sp, color = Color.Gray)
         Spacer(modifier = Modifier.height(4.dp))
-
         allSymbols.forEach { symbol ->
             val setting = beadSettings[symbol] ?: BeadSettings(symbol = symbol)
             val isReferenced = symbol in allReferencedSymbols
-
             if (pendingDeleteSymbol == symbol) {
-                // Инлайн-подтверждение удаления
                 Surface(
                     color = Color(0xFFFFEBEE),
                     shape = RoundedCornerShape(8.dp),
@@ -1345,9 +2353,129 @@ fun BeadsTab(
                 )
             }
         }
+        Spacer(modifier = Modifier.height(32.dp))
     }
 }
-
+@Composable
+fun TrackRoutingMatrix(
+    globalSettings: GlobalSettings,
+    onUpdateRouting: (List<TrackChannelRouting>) -> Unit
+) {
+    val routing = remember(globalSettings.trackRouting) {
+        (0 until 3).map { idx ->
+            globalSettings.trackRouting.getOrElse(idx) {
+                TrackChannelRouting(vibration = idx == 0, sound = idx <= 1, flash = idx == 0 || idx == 2)
+            }
+        }
+    }
+    Surface(
+        color = Color(0xFFF5F5F5),
+        shape = RoundedCornerShape(10.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp)
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+// Заголовки столбцов
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Spacer(modifier = Modifier.weight(1.2f))
+                Text(
+                    text = "Вибро",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    textAlign = TextAlign.Center,
+                    color = Color.DarkGray,
+                    modifier = Modifier
+                        .weight(1f)
+                        .alpha(if (globalSettings.vibration) 1f else 0.4f)
+                )
+                Text(
+                    text = "Звук",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    textAlign = TextAlign.Center,
+                    color = Color.DarkGray,
+                    modifier = Modifier
+                        .weight(1f)
+                        .alpha(if (globalSettings.sound) 1f else 0.4f)
+                )
+                Text(
+                    text = "Свет",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    textAlign = TextAlign.Center,
+                    color = Color.DarkGray,
+                    modifier = Modifier
+                        .weight(1f)
+                        .alpha(if (globalSettings.flash) 1f else 0.4f)
+                )
+            }
+// 3 строки для 3 треков
+            routing.forEachIndexed { idx, row ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Трек ${idx + 1}",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = Color.Black,
+                        modifier = Modifier.weight(1.2f)
+                    )
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .alpha(if (globalSettings.vibration) 1f else 0.4f),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Checkbox(
+                            checked = row.vibration,
+                            onCheckedChange = { checked ->
+                                val updated = routing.toMutableList()
+                                updated[idx] = row.copy(vibration = checked)
+                                onUpdateRouting(updated)
+                            }
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .alpha(if (globalSettings.sound) 1f else 0.4f),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Checkbox(
+                            checked = row.sound,
+                            onCheckedChange = { checked ->
+                                val updated = routing.toMutableList()
+                                updated[idx] = row.copy(sound = checked)
+                                onUpdateRouting(updated)
+                            }
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .alpha(if (globalSettings.flash) 1f else 0.4f),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Checkbox(
+                            checked = row.flash,
+                            onCheckedChange = { checked ->
+                                val updated = routing.toMutableList()
+                                updated[idx] = row.copy(flash = checked)
+                                onUpdateRouting(updated)
+                            }
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
 @Composable
 fun ToggleRow(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
     Row(
@@ -1357,11 +2485,16 @@ fun ToggleRow(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
-        Text(label, fontSize = 14.sp)
+        Text(
+            text = label,
+            fontSize = 14.sp,
+            modifier = Modifier
+                .weight(1f)
+                .padding(end = 8.dp)
+        )
         Switch(checked = checked, onCheckedChange = onChange)
     }
 }
-
 @Composable
 fun BeadSettingRow(
     setting: BeadSettings,
@@ -1375,11 +2508,10 @@ fun BeadSettingRow(
     var patternText by remember(setting.symbol) { mutableStateOf(setting.pattern) }
     val autoPattern = remember(setting.symbol) { defaultPatternForSymbol(setting.symbol) }
     val isCustomized = patternText.trim() != autoPattern.trim()
-
     Surface(
         color = when {
-            isCustomized -> Color(0xFFFFF3E0)   // тёплый — паттерн изменён вручную
-            !isReferenced -> Color(0xFFFAFAFA)  // чуть светлее — «не используется»
+            isCustomized -> Color(0xFFFFF3E0)
+            !isReferenced -> Color(0xFFFAFAFA)
             else -> Color(0xFFF5F5F5)
         },
         shape = RoundedCornerShape(8.dp),
@@ -1388,8 +2520,6 @@ fun BeadSettingRow(
             .padding(vertical = 3.dp)
     ) {
         Column(modifier = Modifier.padding(8.dp)) {
-
-            // Заголовок: имя + бейдж "не используется" + кнопки
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -1400,7 +2530,7 @@ fun BeadSettingRow(
                         text = setting.symbol,
                         fontWeight = FontWeight.Bold,
                         fontSize = 14.sp,
-                        color = Color.Black
+                        color = beadColorForSymbol(setting.symbol, nightMode = false)
                     )
                     if (!isReferenced) {
                         Spacer(modifier = Modifier.width(6.dp))
@@ -1422,21 +2552,21 @@ fun BeadSettingRow(
                     if (!isReferenced) {
                         TextButton(
                             onClick = onRequestDelete,
-                            modifier = Modifier.height(32.dp)
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                            modifier = Modifier.defaultMinSize(minHeight = 32.dp)
                         ) {
                             Text("🗑 Удалить", fontSize = 11.sp, color = Color(0xFFB71C1C))
                         }
                     }
                     TextButton(
                         onClick = { onTest(setting.copy(pattern = patternText)) },
-                        modifier = Modifier.height(32.dp)
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                        modifier = Modifier.defaultMinSize(minHeight = 32.dp)
                     ) {
                         Text("▶ Тест", fontSize = 12.sp)
                     }
                 }
             }
-
-            // Паттерн
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
@@ -1458,8 +2588,6 @@ fun BeadSettingRow(
                     color = Color.Gray
                 )
             }
-
-            // Пометка кастома + кнопка отката
             if (isCustomized) {
                 Row(
                     modifier = Modifier
@@ -1479,7 +2607,8 @@ fun BeadSettingRow(
                             patternText = autoPattern
                             onResetToAuto()
                         },
-                        modifier = Modifier.height(28.dp)
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                        modifier = Modifier.defaultMinSize(minHeight = 32.dp)
                     ) {
                         Text(
                             "↺ Сброс на авто",
@@ -1489,8 +2618,6 @@ fun BeadSettingRow(
                     }
                 }
             }
-
-            // Звук
             Spacer(modifier = Modifier.height(4.dp))
             val launcher = rememberLauncherForActivityResult(
                 contract = ActivityResultContracts.OpenDocument()
@@ -1528,9 +2655,10 @@ fun BeadSettingRow(
                     onClick = {
                         launcher.launch(arrayOf("audio/*"))
                     },
-                    modifier = Modifier.height(28.dp)
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                    modifier = Modifier.defaultMinSize(minHeight = 32.dp)
                 ) {
-                    Text("Файл", fontSize = 11.sp)
+                    Text("Файл", fontSize = 12.sp)
                 }
                 if (setting.customSoundUri != null) {
                     TextButton(
@@ -1543,16 +2671,16 @@ fun BeadSettingRow(
                                 )
                             )
                         },
-                        modifier = Modifier.height(28.dp)
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                        modifier = Modifier.defaultMinSize(minHeight = 32.dp)
                     ) {
-                        Text("Сброс", fontSize = 11.sp, color = Color.Red)
+                        Text("Сброс", fontSize = 12.sp, color = Color.Red)
                     }
                 }
             }
         }
     }
 }
-
 fun resolveFileName(context: Context, uri: Uri): String {
     return try {
         val cursor = context.contentResolver.query(uri, null, null, null, null)
