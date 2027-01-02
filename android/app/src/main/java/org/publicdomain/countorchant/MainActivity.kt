@@ -52,11 +52,14 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.withStyle
@@ -92,19 +95,21 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        val listener = onVolumeKeyPressed ?: return super.onKeyDown(keyCode, event)
         return when (keyCode) {
             KeyEvent.KEYCODE_VOLUME_DOWN -> {
-                onVolumeKeyPressed?.invoke(true)
+                listener.invoke(true)
                 true
             }
             KeyEvent.KEYCODE_VOLUME_UP -> {
-                onVolumeKeyPressed?.invoke(false)
+                listener.invoke(false)
                 true
             }
             else -> super.onKeyDown(keyCode, event)
         }
     }
 }
+
 
 // ============================================================
 //  МОДЕЛИ ДАННЫХ И РОУТИНГ ТРЕКОВ
@@ -137,9 +142,9 @@ data class GlobalSettings(
     val decrementPattern: String = "b.b",
     val invertControls: Boolean = false,
     val minusZoneRatio: Float = 0.33f,
-    val minusColorHex: Long = 0xFFFFEBEE,
-    val plusColorHex: Long = 0xFFE8F5E9,
-    val smoothGradient: Boolean = false,
+    val minusColorHex: Long = 0xFFF5D6D6,
+    val plusColorHex: Long = 0xFFD6F5DB,
+    val smoothGradient: Boolean = true,
     val autoWeightRouting: Boolean = false,
     val trackRouting: List<TrackChannelRouting> = listOf(
         TrackChannelRouting(vibration = true, sound = true, flash = true),
@@ -218,21 +223,8 @@ object BeadPatternCompiler {
 fun defaultPatternForSymbol(symbol: String): String = BeadPatternCompiler.autoPatternFor(symbol)
 
 fun beadWeight(symbol: String, beadSettings: Map<String, BeadSettings>): Long {
-    val letters = symbol.filter { it.isLetter() }.take(2)
-    val upperCount = letters.count { it.isUpperCase() }
-    val sameLetter = letters.length == 2 && letters[0].equals(letters[1], ignoreCase = true)
-
-    val rankScore = when {
-        upperCount == 2 && sameLetter -> 5000L
-        upperCount == 2 -> 4000L
-        upperCount == 1 && letters.length == 1 -> 3000L
-        upperCount == 1 && letters.length == 2 -> 2000L
-        letters.isNotEmpty() -> 1000L
-        else -> 500L
-    }
     val pattern = beadSettings[symbol]?.pattern ?: defaultPatternForSymbol(symbol)
-    val durationScore = BeadPatternCompiler.totalDurationMs(pattern)
-    return rankScore + durationScore
+    return BeadPatternCompiler.totalDurationMs(pattern)
 }
 
 fun beadColorForSymbol(symbol: String?, nightMode: Boolean): Color {
@@ -262,11 +254,16 @@ fun beadColorForSymbol(symbol: String?, nightMode: Boolean): Color {
     }
 }
 
+data class TrackDisplayItem(
+    val symbol: String?,
+    val isTriggered: Boolean
+)
+
 data class RoutedTickOutput(
-    val vibroBead: String?,
-    val soundBead: String?,
-    val flashBead: String?,
-    val displayBeads: List<String>
+    val vibroBeads: List<String>,
+    val soundBeads: List<String>,
+    val flashBeads: List<String>,
+    val displayTracks: List<TrackDisplayItem>
 )
 
 fun resolveMultiTrackOutput(
@@ -274,63 +271,56 @@ fun resolveMultiTrackOutput(
     globalSettings: GlobalSettings,
     beadSettings: Map<String, BeadSettings>
 ): RoutedTickOutput {
-    val activeTracks = activeBeads.take(3)
-    val nonBlankAll = activeTracks.filterNotNull().filter { it.isNotBlank() }
+    data class TrackCandidate(val trackIndex: Int, val symbol: String)
 
-    fun pickHeaviest(candidates: List<String>): String? =
-        candidates.maxByOrNull { beadWeight(it, beadSettings) }
+    fun pickHeaviest(candidates: List<TrackCandidate>): List<TrackCandidate> =
+        listOfNotNull(candidates.maxByOrNull { beadWeight(it.symbol, beadSettings) })
 
-    if (activeTracks.size <= 1) {
-        val single = nonBlankAll.firstOrNull()
-        return RoutedTickOutput(
-            vibroBead = if (globalSettings.vibration) single else null,
-            soundBead = if (globalSettings.sound) single else null,
-            flashBead = if (globalSettings.flash) single else null,
-            displayBeads = nonBlankAll
-        )
-    }
+    val vibroCandidates = mutableListOf<TrackCandidate>()
+    val soundCandidates = mutableListOf<TrackCandidate>()
+    val flashCandidates = mutableListOf<TrackCandidate>()
 
-    if (globalSettings.autoWeightRouting) {
-        val winner = pickHeaviest(nonBlankAll)
-        return RoutedTickOutput(
-            vibroBead = if (globalSettings.vibration) winner else null,
-            soundBead = if (globalSettings.sound) winner else null,
-            flashBead = if (globalSettings.flash) winner else null,
-            displayBeads = listOfNotNull(winner)
-        )
-    }
-
-    val vibroCandidates = mutableListOf<String>()
-    val soundCandidates = mutableListOf<String>()
-    val flashCandidates = mutableListOf<String>()
-    val routedDisplay = mutableListOf<String>()
-
-    activeTracks.forEachIndexed { idx, sym ->
+    activeBeads.take(3).forEachIndexed { idx, sym ->
         if (!sym.isNullOrBlank()) {
             val route = globalSettings.trackRouting.getOrElse(idx) {
                 TrackChannelRouting(vibration = false, sound = false, flash = false)
             }
-            val anyChannelActive =
-                (globalSettings.vibration && route.vibration) ||
-                        (globalSettings.sound && route.sound) ||
-                        (globalSettings.flash && route.flash)
-
-            if (anyChannelActive) {
-                routedDisplay.add(sym)
+            if (globalSettings.vibration && route.vibration) {
+                vibroCandidates.add(TrackCandidate(idx, sym))
             }
-            if (globalSettings.vibration && route.vibration) vibroCandidates.add(sym)
-            if (globalSettings.sound && route.sound) soundCandidates.add(sym)
-            if (globalSettings.flash && route.flash) flashCandidates.add(sym)
+            if (globalSettings.sound && route.sound) {
+                soundCandidates.add(TrackCandidate(idx, sym))
+            }
+            if (globalSettings.flash && route.flash) {
+                flashCandidates.add(TrackCandidate(idx, sym))
+            }
         }
     }
 
+    val finalVibro = if (globalSettings.autoWeightRouting) pickHeaviest(vibroCandidates) else vibroCandidates
+    val finalSound = if (globalSettings.autoWeightRouting) pickHeaviest(soundCandidates) else soundCandidates
+    val finalFlash = if (globalSettings.autoWeightRouting) pickHeaviest(flashCandidates) else flashCandidates
+
+    val triggeredIndices = (finalVibro + finalSound + finalFlash)
+        .map { it.trackIndex }
+        .toSet()
+
+    val displayTracks = activeBeads.mapIndexed { idx, sym ->
+        val clean = sym?.takeIf { it.isNotBlank() }
+        TrackDisplayItem(
+            symbol = clean,
+            isTriggered = clean != null && idx in triggeredIndices
+        )
+    }
+
     return RoutedTickOutput(
-        vibroBead = pickHeaviest(vibroCandidates),
-        soundBead = pickHeaviest(soundCandidates),
-        flashBead = pickHeaviest(flashCandidates),
-        displayBeads = routedDisplay.ifEmpty { nonBlankAll }
+        vibroBeads = finalVibro.map { it.symbol },
+        soundBeads = finalSound.map { it.symbol },
+        flashBeads = finalFlash.map { it.symbol },
+        displayTracks = displayTracks
     )
 }
+
 // ============================================================
 //  ХРАНИЛИЩЕ
 // ============================================================
@@ -468,7 +458,7 @@ class StorageManager(context: Context) {
         prefs.edit()
             .putString("presets", arr.toString())
             .putStringSet("deleted_default_ids", deletedDefaults)
-            .commit()
+            .apply()
     }
 
     fun isDefaultPresetModified(preset: NotationPreset): Boolean {
@@ -497,13 +487,13 @@ class StorageManager(context: Context) {
         val mergedDefaults = defaultPresets.map { def -> currentMap[def.id] ?: def }
         val customOnly = currentPresets.filter { it.id !in defaultIds }
         val restored = mergedDefaults + customOnly
-        prefs.edit().remove("deleted_default_ids").commit()
+        prefs.edit().remove("deleted_default_ids").apply()
         savePresets(restored)
         return restored
     }
     fun loadActivePresetId(): String = prefs.getString("active_preset_id", "1") ?: "1"
     fun saveActivePresetId(id: String) {
-        prefs.edit().putString("active_preset_id", id).commit()
+        prefs.edit().putString("active_preset_id", id).apply()
     }
 
     fun loadCount(): Long = prefs.getLong("current_count", 0L)
@@ -542,7 +532,7 @@ class StorageManager(context: Context) {
                 put("name", v.customSoundName ?: "")
             })
         }
-        prefs.edit().putString("bead_settings", obj.toString()).commit()
+        prefs.edit().putString("bead_settings", obj.toString()).apply()
     }
 
     fun loadGlobalSettings(): GlobalSettings {
@@ -580,9 +570,9 @@ class StorageManager(context: Context) {
             decrementPattern = prefs.getString("gs_decrement_pattern", "b.b") ?: "b.b",
             invertControls = prefs.getBoolean("gs_invert_controls", false),
             minusZoneRatio = prefs.getFloat("gs_minus_ratio", 0.33f).coerceIn(0.1f, 0.9f),
-            minusColorHex = prefs.getLong("gs_minus_color", 0xFFFFEBEE),
-            plusColorHex = prefs.getLong("gs_plus_color", 0xFFE8F5E9),
-            smoothGradient = prefs.getBoolean("gs_smooth_gradient", false),
+            minusColorHex = prefs.getLong("gs_minus_color", 0xFFF5D6D6),
+            plusColorHex = prefs.getLong("gs_plus_color", 0xFFD6F5DB),
+            smoothGradient = prefs.getBoolean("gs_smooth_gradient", true),
             autoWeightRouting = prefs.getBoolean("gs_auto_weight_routing", false),
             trackRouting = loadedRouting
         )
@@ -610,7 +600,7 @@ class StorageManager(context: Context) {
             .putBoolean("gs_smooth_gradient", gs.smoothGradient)
             .putBoolean("gs_auto_weight_routing", gs.autoWeightRouting)
             .putString("gs_track_routing", arr.toString())
-            .commit()
+            .apply()
     }
 }
 
@@ -713,8 +703,9 @@ fun RotatedContainer(
 //  ОСНОВНОЙ ЭКРАН
 // ============================================================
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun BeadCounterApp(registerVolumeListener: ((Boolean) -> Unit) -> Unit) {
+fun BeadCounterApp(registerVolumeListener: (((Boolean) -> Unit)?) -> Unit) {
     val context = LocalContext.current
     val storage = remember { StorageManager(context) }
     val scope = rememberCoroutineScope()
@@ -920,41 +911,53 @@ fun BeadCounterApp(registerVolumeListener: ((Boolean) -> Unit) -> Unit) {
         if (doFlash) flashVisible = false
     }
     fun triggerRoutedResponse(routed: RoutedTickOutput) {
+        val interBeadPauseMs = 180L
+
         fun patternOf(sym: String): String =
             beadSettings[sym]?.pattern ?: defaultPatternForSymbol(sym)
 
-        val vSym = routed.vibroBead
-        val sSym = routed.soundBead
-        val fSym = routed.flashBead
+        val vList = routed.vibroBeads
+        val sList = routed.soundBeads
+        val fList = routed.flashBeads
 
-        val activeSyms = listOfNotNull(vSym, sSym, fSym).distinct()
-        if (activeSyms.size == 1) {
-            val sym = activeSyms.first()
+        if (vList.isNotEmpty() && vList == sList && vList == fList) {
             scope.launch {
-                playSingleChannelPattern(
-                    pattern = patternOf(sym),
-                    customUri = beadSettings[sym]?.customSoundUri,
-                    doVibro = vSym != null,
-                    doSound = sSym != null,
-                    doFlash = fSym != null
-                )
+                vList.forEachIndexed { index, sym ->
+                    if (index > 0) delay(interBeadPauseMs)
+                    playSingleChannelPattern(
+                        pattern = patternOf(sym),
+                        customUri = beadSettings[sym]?.customSoundUri,
+                        doVibro = true,
+                        doSound = true,
+                        doFlash = true
+                    )
+                }
             }
             return
         }
 
-        if (vSym != null) {
+        if (vList.isNotEmpty()) {
             scope.launch {
-                playSingleChannelPattern(patternOf(vSym), null, doVibro = true, doSound = false, doFlash = false)
+                vList.forEachIndexed { index, sym ->
+                    if (index > 0) delay(interBeadPauseMs)
+                    playSingleChannelPattern(patternOf(sym), null, doVibro = true, doSound = false, doFlash = false)
+                }
             }
         }
-        if (sSym != null) {
+        if (sList.isNotEmpty()) {
             scope.launch {
-                playSingleChannelPattern(patternOf(sSym), beadSettings[sSym]?.customSoundUri, doVibro = false, doSound = true, doFlash = false)
+                sList.forEachIndexed { index, sym ->
+                    if (index > 0) delay(interBeadPauseMs)
+                    playSingleChannelPattern(patternOf(sym), beadSettings[sym]?.customSoundUri, doVibro = false, doSound = true, doFlash = false)
+                }
             }
         }
-        if (fSym != null) {
+        if (fList.isNotEmpty()) {
             scope.launch {
-                playSingleChannelPattern(patternOf(fSym), null, doVibro = false, doSound = false, doFlash = true)
+                fList.forEachIndexed { index, sym ->
+                    if (index > 0) delay(interBeadPauseMs)
+                    playSingleChannelPattern(patternOf(sym), null, doVibro = false, doSound = false, doFlash = true)
+                }
             }
         }
     }
@@ -1010,10 +1013,17 @@ fun BeadCounterApp(registerVolumeListener: ((Boolean) -> Unit) -> Unit) {
         }
     }
 
-    LaunchedEffect(engine, globalSettings, beadSettings) {
-        registerVolumeListener { isVolumeDown ->
-            val shouldIncrement = if (globalSettings.invertControls) !isVolumeDown else isVolumeDown
-            if (shouldIncrement) increment() else decrement()
+    DisposableEffect(showSettingsDialog, engine, globalSettings, beadSettings) {
+        if (showSettingsDialog) {
+            registerVolumeListener(null)
+        } else {
+            registerVolumeListener { isVolumeDown ->
+                val shouldIncrement = if (globalSettings.invertControls) !isVolumeDown else isVolumeDown
+                if (shouldIncrement) increment() else decrement()
+            }
+        }
+        onDispose {
+            registerVolumeListener(null)
         }
     }
 
@@ -1143,10 +1153,19 @@ fun BeadCounterApp(registerVolumeListener: ((Boolean) -> Unit) -> Unit) {
     val onTopTap: () -> Unit = { if (globalSettings.invertControls) increment() else decrement() }
     val onBottomTap: () -> Unit = { if (globalSettings.invertControls) decrement() else increment() }
 
+    val latestGlobalSettings by rememberUpdatedState(globalSettings)
+    val latestBeadSettings by rememberUpdatedState(beadSettings)
+    val latestEngine by rememberUpdatedState(engine)
+    val latestCount by rememberUpdatedState(count)
+    val latestIncrement by rememberUpdatedState(::increment)
+    val latestDecrement by rememberUpdatedState(::decrement)
+    val latestOnTopTap by rememberUpdatedState(onTopTap)
+    val latestOnBottomTap by rememberUpdatedState(onBottomTap)
+
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .pointerInput(engine, globalSettings, beadSettings) {
+            .pointerInput(Unit) {
                 var netDragY = 0f
                 var detectedVerticalDirection = 0
                 val earlyThreshold = 25f
@@ -1167,6 +1186,7 @@ fun BeadCounterApp(registerVolumeListener: ((Boolean) -> Unit) -> Unit) {
                     },
                     onDrag = { change, dragAmount ->
                         change.consume()
+                        val gs = latestGlobalSettings
                         if (abs(dragAmount.x) > abs(dragAmount.y) && detectedVerticalDirection == 0) {
                             val dir = if (dragAmount.x > 0) 1 else -1
                             when (horizPhase) {
@@ -1197,9 +1217,9 @@ fun BeadCounterApp(registerVolumeListener: ((Boolean) -> Unit) -> Unit) {
                         if (horizPhase == 0 || legDist < horizLegThreshold) {
                             netDragY += dragAmount.y
                             if (detectedVerticalDirection == 0 && abs(netDragY) > earlyThreshold) {
-                                val isMovingForward = if (globalSettings.invertControls) netDragY < 0 else netDragY > 0
+                                val isMovingForward = if (gs.invertControls) netDragY < 0 else netDragY > 0
                                 detectedVerticalDirection = if (isMovingForward) 1 else -1
-                                if (globalSettings.vibration) {
+                                if (gs.vibration) {
                                     startSwipeVibro(vibrator, forward = isMovingForward)
                                 }
                             }
@@ -1207,20 +1227,21 @@ fun BeadCounterApp(registerVolumeListener: ((Boolean) -> Unit) -> Unit) {
                     },
                     onDragEnd = {
                         vibrator.cancel()
+                        val gs = latestGlobalSettings
                         if (horizPhase == 2 && legDist >= horizLegThreshold) {
                             showSettingsDialog = true
                         } else if (detectedVerticalDirection != 0 && abs(netDragY) > commitThreshold) {
-                            val isCommitForward = if (globalSettings.invertControls) netDragY < -commitThreshold else netDragY > commitThreshold
+                            val isCommitForward = if (gs.invertControls) netDragY < -commitThreshold else netDragY > commitThreshold
                             if (isCommitForward) {
-                                increment(withResponse = false)
+                                latestIncrement(false)
                                 scope.launch {
                                     delay(180L)
-                                    val landedEval = engine.evaluate(count)
-                                    val routed = resolveMultiTrackOutput(landedEval.activeBeads, globalSettings, beadSettings)
+                                    val landedEval = latestEngine.evaluate(latestCount)
+                                    val routed = resolveMultiTrackOutput(landedEval.activeBeads, latestGlobalSettings, latestBeadSettings)
                                     triggerRoutedResponse(routed)
                                 }
                             } else {
-                                decrement(withSignal = count == 0L)
+                                latestDecrement(latestCount == 0L)
                             }
                         }
                     },
@@ -1255,8 +1276,8 @@ fun BeadCounterApp(registerVolumeListener: ((Boolean) -> Unit) -> Unit) {
                     .fillMaxWidth()
                     .weight(topWeight)
                     .background(if (globalSettings.smoothGradient) Color.Transparent else topColor)
-                    .pointerInput(engine, globalSettings, beadSettings) {
-                        detectTapGestures(onTap = { onTopTap() })
+                    .pointerInput(Unit) {
+                        detectTapGestures(onTap = { latestOnTopTap() })
                     }
             )
             if (!globalSettings.smoothGradient) {
@@ -1267,8 +1288,8 @@ fun BeadCounterApp(registerVolumeListener: ((Boolean) -> Unit) -> Unit) {
                     .fillMaxWidth()
                     .weight(bottomWeight)
                     .background(if (globalSettings.smoothGradient) Color.Transparent else bottomColor)
-                    .pointerInput(engine, globalSettings, beadSettings) {
-                        detectTapGestures(onTap = { onBottomTap() })
+                    .pointerInput(Unit) {
+                        detectTapGestures(onTap = { latestOnBottomTap() })
                     }
             )
         }
@@ -1362,7 +1383,8 @@ fun BeadCounterApp(registerVolumeListener: ((Boolean) -> Unit) -> Unit) {
                         color = if (globalSettings.nightMode) Color(0xFF888888) else Color.DarkGray
                     )
                 }
-                val displayBeads = routedOutput.displayBeads
+                                val displayTracks = routedOutput.displayTracks
+                val hasVisibleBeads = displayTracks.any { it.symbol != null }
                 Column(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
@@ -1371,7 +1393,7 @@ fun BeadCounterApp(registerVolumeListener: ((Boolean) -> Unit) -> Unit) {
                         .padding(horizontal = 16.dp, vertical = 16.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    if (displayBeads.isEmpty()) {
+                    if (!hasVisibleBeads) {
                         Text(
                             text = "—",
                             fontSize = 24.sp,
@@ -1380,29 +1402,46 @@ fun BeadCounterApp(registerVolumeListener: ((Boolean) -> Unit) -> Unit) {
                             textAlign = TextAlign.Center
                         )
                     } else {
-                        val symbolLine = buildAnnotatedString {
-                            displayBeads.forEachIndexed { idx, sym ->
-                                if (idx > 0) {
-                                    withStyle(SpanStyle(color = dimColor, fontWeight = FontWeight.Normal)) {
-                                        append("  ·  ")
-                                    }
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            displayTracks.forEach { item ->
+                                val sym = item.symbol
+                                val baseColor = beadColorForSymbol(sym, globalSettings.nightMode)
+                                val isActive = item.isTriggered
+                                val badgeAlpha = when {
+                                    sym == null -> 0.35f
+                                    isActive -> 1f
+                                    else -> 0.45f
                                 }
-                                withStyle(
-                                    SpanStyle(
-                                        color = beadColorForSymbol(sym, globalSettings.nightMode),
-                                        fontWeight = FontWeight.Bold
-                                    )
+                                val bgAlpha = if (isActive) 0.14f else 0.05f
+                                val borderAlpha = if (isActive) 0.55f else 0.2f
+
+                                Box(
+                                    modifier = Modifier
+                                        .alpha(badgeAlpha)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(baseColor.copy(alpha = bgAlpha))
+                                        .border(
+                                            width = if (isActive) 1.5.dp else 1.dp,
+                                            color = baseColor.copy(alpha = borderAlpha),
+                                            shape = RoundedCornerShape(10.dp)
+                                        )
+                                        .padding(horizontal = 12.dp, vertical = 5.dp),
+                                    contentAlignment = Alignment.Center
                                 ) {
-                                    append(sym)
+                                    Text(
+                                        text = sym ?: "—",
+                                        fontSize = 20.sp,
+                                        fontWeight = if (isActive) FontWeight.Bold else FontWeight.Medium,
+                                        color = baseColor,
+                                        textAlign = TextAlign.Center
+                                    )
                                 }
                             }
                         }
-                        Text(
-                            text = symbolLine,
-                            fontSize = 24.sp,
-                            textAlign = TextAlign.Center,
-                            maxLines = 2
-                        )
                     }
                 }
             }
@@ -1568,8 +1607,10 @@ fun AppearanceTab(
     globalSettings: GlobalSettings,
     onUpdateGlobalSettings: (GlobalSettings) -> Unit
 ) {
-    val minusPercent = (globalSettings.minusZoneRatio * 100).toInt()
+    val uriHandler = LocalUriHandler.current
+    val minusPercent = Math.round(globalSettings.minusZoneRatio * 100f).coerceIn(10, 90)
     val plusPercent = 100 - minusPercent
+    var percentInput by remember(minusPercent) { mutableStateOf(minusPercent.toString()) }
 
     Column(
         modifier = Modifier
@@ -1590,16 +1631,47 @@ fun AppearanceTab(
 
         HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
 
-        Text(
-            text = "Размер зон: «−» $minusPercent% / «+» $plusPercent%",
-            fontSize = 13.sp,
-            color = Color.Gray
-        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = "Размер зон: «−» $minusPercent% / «+» $plusPercent%",
+                fontSize = 13.sp,
+                color = Color.Gray
+            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(
+                    value = percentInput,
+                    onValueChange = { raw ->
+                        val digits = raw.filter { it.isDigit() }.take(2)
+                        percentInput = digits
+                        val parsed = digits.toIntOrNull()
+                        if (parsed != null && parsed in 10..90) {
+                            onUpdateGlobalSettings(
+                                globalSettings.copy(minusZoneRatio = parsed / 100f)
+                            )
+                        }
+                    },
+                    singleLine = true,
+                    textStyle = LocalTextStyle.current.copy(
+                        fontSize = 13.sp,
+                        textAlign = TextAlign.Center
+                    ),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.width(64.dp)
+                )
+                Spacer(modifier = Modifier.width(4.dp))
+                Text("%", fontSize = 13.sp, color = Color.Gray)
+            }
+        }
         Slider(
             value = globalSettings.minusZoneRatio,
             onValueChange = { raw ->
-                val snapped = (Math.round(raw * 20f) / 20f).coerceIn(0.1f, 0.9f)
-                onUpdateGlobalSettings(globalSettings.copy(minusZoneRatio = snapped))
+                val snappedPercent = Math.round(raw * 100f).coerceIn(10, 90)
+                percentInput = snappedPercent.toString()
+                onUpdateGlobalSettings(globalSettings.copy(minusZoneRatio = snappedPercent / 100f))
             },
             valueRange = 0.1f..0.9f
         )
@@ -1637,13 +1709,14 @@ fun AppearanceTab(
 
         OutlinedButton(
             onClick = {
+                percentInput = "33"
                 onUpdateGlobalSettings(
                     globalSettings.copy(
                         invertControls = false,
                         minusZoneRatio = 0.33f,
-                        minusColorHex = 0xFFFFEBEE,
-                        plusColorHex = 0xFFE8F5E9,
-                        smoothGradient = false
+                        minusColorHex = 0xFFF5D6D6,
+                        plusColorHex = 0xFFD6F5DB,
+                        smoothGradient = true
                     )
                 )
             },
@@ -1651,6 +1724,42 @@ fun AppearanceTab(
         ) {
             Text("↺ Сбросить вид по умолчанию", fontSize = 12.sp)
         }
+
+        HorizontalDivider(modifier = Modifier.padding(vertical = 16.dp))
+
+        Surface(
+            color = Color(0xFFF5F5F5),
+            shape = RoundedCornerShape(10.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(12.dp)) {
+                Text(
+                    text = "О приложении",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color.Black
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "Приложение и его исходный код переданы в общественное достояние (Public Domain) по лицензии CC0 1.0 Universal.",
+                    fontSize = 12.sp,
+                    color = Color.DarkGray
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "https://github.com/romangoose/ChapletNotation",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = Color(0xFF1976D2),
+                    modifier = Modifier.clickable {
+                        try {
+                            uriHandler.openUri("https://github.com/romangoose/ChapletNotation")
+                        } catch (_: Exception) {}
+                    }
+                )
+            }
+        }
+
         Spacer(modifier = Modifier.height(32.dp))
     }
 }
@@ -1701,11 +1810,25 @@ fun TwoStepColorPicker(
         )
         if (hsv[1] < 0.04f) -1f
         else baseHues.filter { it.second >= 0f }
-            .minByOrNull { abs(it.second - hsv[0]) }?.second ?: 0f
+            .minByOrNull { (_, h) ->
+                val diff = abs(h - hsv[0])
+                minOf(diff, 360f - diff)
+            }?.second ?: 0f
     }
 
     var activeHue by remember(selectedHex) { mutableFloatStateOf(initialHue) }
     val currentShades = remember(activeHue) { shadesForHue(activeHue) }
+    val selectedShadeIndex = remember(selectedHex, currentShades) {
+        val exact = currentShades.indexOf(selectedHex)
+        if (exact >= 0) exact
+        else {
+            val targetColor = Color(selectedHex)
+            currentShades.indices.minByOrNull { idx ->
+                val sc = Color(currentShades[idx])
+                abs(sc.red - targetColor.red) + abs(sc.green - targetColor.green) + abs(sc.blue - targetColor.blue)
+            } ?: 1
+        }
+    }
 
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(
@@ -1751,8 +1874,8 @@ fun TwoStepColorPicker(
                 .clip(RoundedCornerShape(10.dp))
                 .border(1.dp, Color.Gray.copy(alpha = 0.4f), RoundedCornerShape(10.dp))
         ) {
-            currentShades.forEach { shadeHex ->
-                val isShadeSelected = shadeHex == selectedHex
+            currentShades.forEachIndexed { idx, shadeHex ->
+                val isShadeSelected = idx == selectedShadeIndex
                 Box(
                     modifier = Modifier
                         .weight(1f)
@@ -1774,6 +1897,7 @@ fun TwoStepColorPicker(
         }
     }
 }
+
 @Composable
 fun NotationsTab(
     presets: List<NotationPreset>,
@@ -2153,14 +2277,13 @@ fun BeadsTab(
     onTestBead: (BeadSettings) -> Unit,
     onTestPattern: (String) -> Unit
 ) {
-    val allReferencedSymbols: Set<String> = presetBeadCache.values
-        .flatMap { it.second }
-        .toSet()
-        .let { cached ->
-            try { cached + engine.getAllBeadNames() }
-            catch (_: Exception) { cached }
-        }
-    val allSymbols = remember(beadSettings, allReferencedSymbols) {
+    val cacheSnapshot = presetBeadCache.toMap()
+    val allReferencedSymbols: Set<String> = remember(cacheSnapshot, engine) {
+        val cached = cacheSnapshot.values.flatMap { it.second }.toSet()
+        try { cached + engine.getAllBeadNames() }
+        catch (_: Exception) { cached }
+    }
+    val allSymbols = remember(beadSettings.keys, allReferencedSymbols) {
         (beadSettings.keys + allReferencedSymbols).toSortedSet()
     }
     var decPatternText by remember { mutableStateOf(globalSettings.decrementPattern) }
@@ -2186,25 +2309,26 @@ fun BeadsTab(
         }
         HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
 // БЛОК МАРШРУТИЗАЦИИ ТРЕКОВ (МАТРИЦА 3x3)
-        Text("Многотрековость (до 3 треков):", fontSize = 13.sp, color = Color.Gray)
+        Text("Маршрутизация треков (до 3 треков):", fontSize = 13.sp, color = Color.Gray)
         Spacer(modifier = Modifier.height(4.dp))
-        ToggleRow("Выбор по весу (авто-приоритет)", globalSettings.autoWeightRouting) {
+        TrackRoutingMatrix(
+            globalSettings = globalSettings,
+            onUpdateRouting = { updatedList ->
+                onUpdateGlobalSettings(globalSettings.copy(trackRouting = updatedList))
+            }
+        )
+        ToggleRow("Автовес при совпадении в одном канале", globalSettings.autoWeightRouting) {
             onUpdateGlobalSettings(globalSettings.copy(autoWeightRouting = it))
         }
-        if (!globalSettings.autoWeightRouting) {
-            TrackRoutingMatrix(
-                globalSettings = globalSettings,
-                onUpdateRouting = { updatedList ->
-                    onUpdateGlobalSettings(globalSettings.copy(trackRouting = updatedList))
-                }
-            )
-            Text(
-                text = "Для схем из 1 трека автоматически работают все включённые каналы.",
-                fontSize = 11.sp,
-                color = Color.Gray,
-                modifier = Modifier.padding(top = 4.dp)
-            )
-        }
+        Text(
+            text = if (globalSettings.autoWeightRouting)
+                "Если в одном канале срабатывают несколько треков, звучит бусина с самым длинным паттерном."
+            else
+                "Если в одном канале срабатывают несколько треков, они проигрываются по очереди.",
+            fontSize = 11.sp,
+            color = Color.Gray,
+            modifier = Modifier.padding(bottom = 4.dp)
+        )
         HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
         val defaultDecPattern = "b.b"
         val isDecCustomized = decPatternText.trim() != defaultDecPattern
